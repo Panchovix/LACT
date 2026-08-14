@@ -508,6 +508,23 @@ pub struct NvidiaClocksTable {
     pub gpu_vf_curve: Vec<NvidiaVfPoint>,
     #[serde(default)]
     pub voltage_boost: Option<NvidiaVoltageBoost>,
+    /// Offsets for clock domains that are not exposed through NVML, such as XBAR
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clock_domain_offsets: Vec<NvidiaClockDomainOffset>,
+}
+
+/// Adjustable offsets of a single Nvidia clock domain
+#[skip_serializing_none]
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
+pub struct NvidiaClockDomainOffset {
+    /// Nvidia clock domain id, used as the key when setting offsets
+    pub domain: u32,
+    /// Human readable domain name, e.g. `XBAR`
+    pub name: String,
+    /// Frequency offset, in MHz
+    pub freq: NvidiaClockOffset,
+    /// Offset of the domain's MSVDD rail, in mV
+    pub voltage: Option<NvidiaClockOffset>,
 }
 
 #[skip_serializing_none]
@@ -521,6 +538,31 @@ pub struct NvidiaClockDomains {
     pub xbar_voltage_offset: Option<NvidiaVoltageOffset>,
     #[serde(default)]
     pub sys_voltage_offset: Option<NvidiaVoltageOffset>,
+}
+
+impl NvidiaClockDomains {
+    /// Project the named fields from the same reading used for the full list.
+    pub fn from_offsets(offsets: &[NvidiaClockDomainOffset]) -> Option<Self> {
+        let mut result = Self::default();
+        for offset in offsets {
+            let (clock, voltage) = match offset.domain {
+                1 => (
+                    &mut result.xbar_clock_offset,
+                    &mut result.xbar_voltage_offset,
+                ),
+                2 => (&mut result.sys_clock_offset, &mut result.sys_voltage_offset),
+                _ => continue,
+            };
+            *clock = Some(offset.freq);
+            *voltage = offset.voltage.map(|value| NvidiaVoltageOffset {
+                current: value.current,
+                default: value.default,
+                min: value.min,
+                max: value.max,
+            });
+        }
+        (result != Self::default()).then_some(result)
+    }
 }
 
 /// Nvidia core voltage boost, in percent

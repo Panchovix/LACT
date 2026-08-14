@@ -46,7 +46,7 @@ pub struct GpuConfig {
     pub power_mizer_mode: Option<PowerMizerMode>,
     pub power_cap: Option<f64>,
     pub performance_level: Option<PerformanceLevel>,
-    #[serde(default, flatten)]
+    #[serde(default, flatten, deserialize_with = "deserialize_clocks")]
     pub clocks_configuration: ClocksConfiguration,
     pub power_profile_mode_index: Option<u16>,
     /// Outer vector is for power profile components, inner vector is for the heuristics within a component
@@ -96,10 +96,20 @@ pub struct ClocksConfiguration {
         deserialize_with = "int_map::deserialize"
     )]
     pub nvidia_gpu_vf_curve: IndexMap<u8, NvidiaCurvePoint>,
+    #[serde(
+        default,
+        skip_serializing_if = "IndexMap::is_empty",
+        deserialize_with = "int_map::deserialize"
+    )]
+    pub clock_domain_offsets: IndexMap<u32, i32>,
+    #[serde(
+        default,
+        skip_serializing_if = "IndexMap::is_empty",
+        deserialize_with = "int_map::deserialize"
+    )]
+    pub clock_domain_voltage_offsets: IndexMap<u32, i32>,
     pub voltage_offset: Option<i32>,
     pub voltage_boost: Option<i32>,
-    #[serde(default, skip_serializing_if = "NvidiaClockDomainsConfig::is_empty")]
-    pub nvidia_clock_domains: NvidiaClockDomainsConfig,
 }
 
 impl ClocksConfiguration {
@@ -142,6 +152,22 @@ impl ClocksConfiguration {
             ClockspeedType::MemVfCurveVoltage(point) => {
                 self.mem_vf_curve.entry(point).or_default().voltage = value;
             }
+            ClockspeedType::ClockDomainOffset(domain) => match value {
+                Some(value) => {
+                    self.clock_domain_offsets.insert(domain, value);
+                }
+                None => {
+                    self.clock_domain_offsets.shift_remove(&domain);
+                }
+            },
+            ClockspeedType::ClockDomainVoltageOffset(domain) => match value {
+                Some(value) => {
+                    self.clock_domain_voltage_offsets.insert(domain, value);
+                }
+                None => {
+                    self.clock_domain_voltage_offsets.shift_remove(&domain);
+                }
+            },
             ClockspeedType::Reset => {
                 *self = ClocksConfiguration::default();
             }
@@ -176,6 +202,40 @@ impl NvidiaClockDomainsConfig {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+// Import upstream profiles once. Keep the domain maps as the only source
+// of truth across edits, profile changes and restart handoffs.
+fn deserialize_clocks<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ClocksConfiguration, D::Error> {
+    #[derive(Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        nvidia_clock_domains: NvidiaClockDomainsConfig,
+        #[serde(flatten)]
+        clocks: ClocksConfiguration,
+    }
+
+    let Settings {
+        nvidia_clock_domains: named,
+        mut clocks,
+    } = Settings::deserialize(deserializer)?;
+    for (id, freq, voltage) in [
+        (1, named.xbar_clock_offset, named.xbar_voltage_offset),
+        (2, named.sys_clock_offset, named.sys_voltage_offset),
+    ] {
+        if let Some(value) = freq {
+            clocks.clock_domain_offsets.entry(id).or_insert(value);
+        }
+        if let Some(value) = voltage {
+            clocks
+                .clock_domain_voltage_offsets
+                .entry(id)
+                .or_insert(value);
+        }
+    }
+    Ok(clocks)
 }
 
 mod int_map {
@@ -245,6 +305,36 @@ pub fn default_fan_static_speed() -> f32 {
 #[cfg(test)]
 mod tests {
     use super::GpuConfig;
+
+    #[test]
+    fn upstream_domains_import_once_and_preserve_explicit_map_entries() {
+        let config: GpuConfig = serde_json::from_value(serde_json::json!({
+            "nvidia_clock_domains": {
+                "xbar_clock_offset": 400, "sys_clock_offset": -125,
+                "xbar_voltage_offset": -10, "sys_voltage_offset": 5
+            },
+            "clock_domain_offsets": {"1": 0, "20": 100},
+            "clock_domain_voltage_offsets": {"2": 0},
+            "mem_clock_offsets": {"0": -2000}
+        }))
+        .unwrap();
+        let clocks = &config.clocks_configuration;
+        assert_eq!(
+            clocks.clock_domain_offsets,
+            [(1, 0), (2, -125), (20, 100)].into()
+        );
+        assert_eq!(
+            clocks.clock_domain_voltage_offsets,
+            [(1, -10), (2, 0)].into()
+        );
+        assert_eq!(clocks.mem_clock_offsets[&0], -2000);
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert!(encoded.get("nvidia_clock_domains").is_none());
+        assert_eq!(
+            serde_json::from_value::<GpuConfig>(encoded).unwrap(),
+            config
+        );
+    }
 
     #[test]
     fn deserialize_config_json() {
