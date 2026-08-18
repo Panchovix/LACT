@@ -37,6 +37,7 @@ const DEFAULT_VOLTAGE_OFFSET_RANGE: i32 = 250;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClocksSetting {
     Clock(ClockspeedType),
+    MsvddMaster,
     UmaCarveout,
 }
 
@@ -49,6 +50,7 @@ pub struct ClocksFrame {
     rows: FactoryHashMap<ClocksSetting, SettingRow<ClocksSetting>>,
     size_groups: SizeGroups,
     changed_settings: HashSet<ClocksSetting>,
+    initial_domain_values: std::collections::HashMap<ClockspeedType, i32>,
     uma_carveout: Option<AmdUmaCarveout>,
     secondary_p_state_clocks: HashSet<ClockspeedType>,
     domain: ClockDomain,
@@ -363,6 +365,7 @@ impl relm4::Component for ClocksFrame {
                 }),
             size_groups: SizeGroups::default(),
             changed_settings: HashSet::new(),
+            initial_domain_values: Default::default(),
             uma_carveout: None,
             secondary_p_state_clocks: HashSet::new(),
             domain,
@@ -422,6 +425,7 @@ impl relm4::Component for ClocksFrame {
                 self.rows.clear();
                 self.size_groups = SizeGroups::default();
                 self.changed_settings.clear();
+                self.initial_domain_values.clear();
                 self.secondary_p_state_clocks.clear();
 
                 self.enable_locked_clocks.set_value(false);
@@ -498,7 +502,7 @@ impl relm4::Component for ClocksFrame {
                                 || (self.secondary_p_states_enabled()
                                     && self.show_all_pstates.value())
                         }
-                        ClocksSetting::UmaCarveout => true,
+                        ClocksSetting::UmaCarveout | ClocksSetting::MsvddMaster => true,
                     };
                     self.rows.send(setting, SettingRowMsg::SetVisible(visible));
                 }
@@ -587,11 +591,83 @@ impl ClocksFrame {
                 ..Default::default()
             },
         );
+        if self.domain == ClockDomain::Advanced {
+            if let Some(value) = self
+                .rows
+                .get(&ClocksSetting::Clock(clock_type))
+                .and_then(|row| row.get_value().as_numeric())
+            {
+                self.initial_domain_values.insert(clock_type, value as i32);
+            }
+        }
         if data.is_secondary_p_state {
             self.secondary_p_state_clocks.insert(clock_type);
         } else {
             self.secondary_p_state_clocks.remove(&clock_type);
         }
+    }
+
+    fn set_msvdd_master(&mut self, data: ClocksData) {
+        if data.min > data.max {
+            return;
+        }
+        self.rows.insert(
+            ClocksSetting::MsvddMaster,
+            SettingRowInit {
+                title: data
+                    .custom_title
+                    .unwrap_or_else(|| fl!(I18N, "msvdd-offset")),
+                info_text: fl!(I18N, "msvdd-offset-tooltip"),
+                label_group: Some(self.size_groups.label.clone()),
+                input_group: Some(self.size_groups.input.clone()),
+                control: AdjustmentInit {
+                    unit: fl!(I18N, "mv"),
+                    value: f64::from(data.current),
+                    lower: f64::from(data.min),
+                    upper: f64::from(data.max),
+                    lower_label_group: Some(self.size_groups.lower_label.clone()),
+                    upper_label_group: Some(self.size_groups.upper_label.clone()),
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    // Connect only the freshly built rows. A queued message from an old GPU
+    // must not propagate a master edit into the new GPU's controls.
+    fn connect_msvdd_master(&self) {
+        let Some(master) = self.rows.get(&ClocksSetting::MsvddMaster) else {
+            return;
+        };
+        let SettingControl::Adjustment(control) = &master.control else {
+            return;
+        };
+        let targets: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|(setting, row)| {
+                if matches!(
+                    setting,
+                    ClocksSetting::Clock(ClockspeedType::ClockDomainVoltageOffset(_))
+                ) && let SettingControl::Adjustment(control) = &row.control
+                {
+                    Some(control.widgets().spinbutton.adjustment())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        control
+            .widgets()
+            .spinbutton
+            .adjustment()
+            .connect_value_changed(move |source| {
+                for target in &targets {
+                    target.set_value(source.value());
+                }
+            });
     }
 
     fn set_uma_carveout(&mut self) {
@@ -888,6 +964,31 @@ impl ClocksFrame {
             );
         }
 
+        // Every one of these domains is fed by the same MSVDD rail, so offsetting
+        // all of them together is the common case. The master row covers that,
+        // and the per-domain rows below it stay editable as overrides.
+        let voltages: Vec<_> = table
+            .clock_domain_offsets
+            .iter()
+            .filter_map(|domain_offset| domain_offset.voltage.as_ref())
+            .collect();
+
+        if self.domain == ClockDomain::Advanced && voltages.len() > 1 {
+            self.set_msvdd_master(ClocksData {
+                // The highest offset in effect, so the master reflects the
+                // largest change the domains have between them.
+                current: voltages
+                    .iter()
+                    .map(|voltage| voltage.current)
+                    .max()
+                    .unwrap(),
+                // Only values every domain accepts, as the master sets them all.
+                min: voltages.iter().map(|voltage| voltage.min).max().unwrap(),
+                max: voltages.iter().map(|voltage| voltage.max).min().unwrap(),
+                ..Default::default()
+            });
+        }
+
         for domain_offset in &table.clock_domain_offsets {
             self.set_clock(
                 ClockspeedType::ClockDomainOffset(domain_offset.domain),
@@ -921,6 +1022,8 @@ impl ClocksFrame {
                 );
             }
         }
+
+        self.connect_msvdd_master();
 
         if let Some(voltage_boost) = table.voltage_boost {
             self.set_clock(
@@ -963,6 +1066,15 @@ impl ClocksFrame {
                     && self.secondary_p_state_clocks.contains(clock_type)
                 {
                     return None;
+                }
+                // A GTK adjustment changes before the factory delivers its message.
+                // Always serialize a real domain edit, never an untouched readback.
+                if let Some(initial) = self.initial_domain_values.get(clock_type) {
+                    let value = row.get_value().as_numeric()? as i32;
+                    return (value != *initial).then_some(SetClocksCommand {
+                        r#type: *clock_type,
+                        value: Some(value),
+                    });
                 }
                 let value = match clock_type {
                     // If nvidia options are enabled, we always set locked clocks to None or Some
