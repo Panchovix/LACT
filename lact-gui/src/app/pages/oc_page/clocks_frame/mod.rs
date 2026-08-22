@@ -57,6 +57,7 @@ pub struct ClocksFrame {
     vram_clock_ratio: f64,
     show_nvidia_options: bool,
     vf_curve_available: bool,
+    msvdd_curve_available: bool,
     show_all_pstates: BoolBinding,
     vf_curve_editing: BoolBinding,
     enable_locked_clocks: BoolBinding,
@@ -218,6 +219,17 @@ impl relm4::Component for ClocksFrame {
                 },
 
                 append = &gtk::Button {
+                    set_label: &fl!(I18N, "msvdd-curve-editor"),
+
+                    #[watch]
+                    set_visible: model.domain == ClockDomain::Advanced && model.msvdd_curve_available,
+
+                    connect_clicked[sender] => move |_| {
+                        sender.output(OcPageMsg::ShowMsvddCurveEditor).unwrap();
+                    }
+                },
+
+                append = &gtk::Button {
                     set_label: &fl!(I18N, "reset-now-button"),
                     set_tooltip_text: Some(&fl!(I18N, "reset-oc-tooltip")),
 
@@ -373,6 +385,7 @@ impl relm4::Component for ClocksFrame {
             vram_clock_ratio: 1.0,
             show_nvidia_options: false,
             vf_curve_available: false,
+            msvdd_curve_available: false,
             show_all_pstates,
             vf_curve_editing,
             enable_locked_clocks: BoolBinding::new(false),
@@ -432,6 +445,7 @@ impl relm4::Component for ClocksFrame {
                 self.enable_locked_clocks.set_value(false);
                 self.vf_curve_editing.set_value(vf_curve_is_configured);
                 self.show_nvidia_options = false;
+                self.msvdd_curve_available = false;
 
                 if let Some(table) = clocks_table {
                     match table.as_ref() {
@@ -917,6 +931,7 @@ impl ClocksFrame {
     fn set_nvidia_table(&mut self, table: &NvidiaClocksTable) {
         self.show_nvidia_options = self.domain != ClockDomain::Advanced;
         self.vf_curve_available = !table.gpu_vf_curve.is_empty();
+        self.msvdd_curve_available = !table.domain_vf_curves.is_empty();
 
         let locked = match self.domain {
             ClockDomain::Gpu => Some((
