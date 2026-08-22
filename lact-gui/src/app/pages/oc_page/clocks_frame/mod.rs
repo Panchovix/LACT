@@ -591,14 +591,13 @@ impl ClocksFrame {
                 ..Default::default()
             },
         );
-        if self.domain == ClockDomain::Advanced {
-            if let Some(value) = self
+        if self.domain == ClockDomain::Advanced
+            && let Some(value) = self
                 .rows
                 .get(&ClocksSetting::Clock(clock_type))
                 .and_then(|row| row.get_value().as_numeric())
-            {
-                self.initial_domain_values.insert(clock_type, value as i32);
-            }
+        {
+            self.initial_domain_values.insert(clock_type, value as i32);
         }
         if data.is_secondary_p_state {
             self.secondary_p_state_clocks.insert(clock_type);
@@ -974,17 +973,26 @@ impl ClocksFrame {
             .collect();
 
         if self.domain == ClockDomain::Advanced && voltages.len() > 1 {
+            let highest = voltages
+                .iter()
+                .map(|voltage| voltage.current)
+                .max()
+                .unwrap();
+            // The domains carry independent offsets, so there is no single value to
+            // show unless they happen to agree. When they do not, the master says so
+            // rather than inventing one, and sits at the largest of them so that
+            // moving it starts from the offset currently doing the most.
+            let agreed = voltages
+                .iter()
+                .all(|voltage| voltage.current == highest)
+                .then_some(highest);
+
             self.set_msvdd_master(ClocksData {
-                // The highest offset in effect, so the master reflects the
-                // largest change the domains have between them.
-                current: voltages
-                    .iter()
-                    .map(|voltage| voltage.current)
-                    .max()
-                    .unwrap(),
+                current: agreed.unwrap_or(highest),
                 // Only values every domain accepts, as the master sets them all.
                 min: voltages.iter().map(|voltage| voltage.min).max().unwrap(),
                 max: voltages.iter().map(|voltage| voltage.max).min().unwrap(),
+                custom_title: agreed.is_none().then(|| fl!(I18N, "msvdd-offset-mixed")),
                 ..Default::default()
             });
         }
