@@ -33,6 +33,7 @@ use vf_curve::{VfCurveEditor, VfCurveEditorInit, VfCurveEditorMsg};
 pub struct OcPage {
     stats_section: relm4::Controller<GpuStatsSection>,
 
+    is_nvidia: bool,
     power_frame: relm4::Controller<PowerFrame>,
     power_states_dialog: relm4::Controller<PowerStatesDialog>,
     gpu_clocks_frame: relm4::Controller<ClocksFrame>,
@@ -61,6 +62,7 @@ pub enum OcPageMsg {
         vf_curve_is_configured: bool,
     },
     ProfileModesTable(Option<PowerProfileModesTable>),
+    NvidiaPowerCapMode(config::NvidiaPowerCapMode),
     PowerStates {
         pstates: PowerStates,
         configured: bool,
@@ -171,6 +173,7 @@ impl relm4::Component for OcPage {
 
         let model = Self {
             stats_section,
+            is_nvidia: false,
             power_frame,
             power_states_dialog,
             gpu_clocks_frame,
@@ -213,6 +216,7 @@ impl relm4::Component for OcPage {
                     }
                 }
                 PageUpdate::Info(info) => {
+                    self.is_nvidia = info.driver.split_ascii_whitespace().next() == Some("nvidia");
                     let vram_clock_ratio = info.vram_clock_ratio();
 
                     self.stats_section
@@ -252,6 +256,10 @@ impl relm4::Component for OcPage {
                     .emit(VfCurveEditorMsg::Clocks(table.clone()));
                 self.msvdd_curve_editor
                     .emit(MsvddCurveEditorMsg::Clocks(table.clone()));
+            }
+            OcPageMsg::NvidiaPowerCapMode(mode) => {
+                self.power_frame
+                    .emit(PowerFrameMsg::NvidiaMode(self.is_nvidia.then_some(mode)));
             }
             OcPageMsg::ProfileModesTable(modes_table) => {
                 self.power_frame
