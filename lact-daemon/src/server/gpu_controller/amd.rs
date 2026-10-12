@@ -821,6 +821,7 @@ impl GpuController for AmdGpuController {
                 drm_info,
                 vram_size: self.handle.get_total_vram().ok(),
                 flags,
+                nvidia_runtime: None,
             }
         })
     }
