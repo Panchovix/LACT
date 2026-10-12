@@ -778,6 +778,7 @@ impl GpuController for IntelGpuController {
                     Some(vram_info.total)
                 },
                 flags,
+                nvidia_runtime: None,
             }
         })
     }
