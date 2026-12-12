@@ -1247,3 +1247,110 @@ fn get_row_step(clock_type: ClockspeedType) -> f64 {
         ClockspeedType::Reset => unreachable!(),
     }
 }
+
+#[cfg(all(test, feature = "gtk-tests"))]
+mod tests {
+    use super::*;
+    use crate::app::utils::ext::RelmLaunchable;
+    use lact_schema::{NvidiaClockDomainOffset, NvidiaClockRatio};
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn advanced_domain_edits_merge_with_stored_clocks() {
+        adw::init().unwrap();
+        let context = gtk::glib::MainContext::default();
+        let _guard = context.acquire().unwrap();
+        let frame = ClocksFrame::detach(ClocksFrameInit {
+            domain: ClockDomain::Advanced,
+            show_all_pstates: BoolBinding::new(false),
+            vf_curve_editing: BoolBinding::new(false),
+        });
+        let load = |table| {
+            frame.emit(ClocksFrameMsg::Clocks {
+                table: Some(Arc::new(ClocksTable::Nvidia(table))),
+                vf_curve_is_configured: false,
+            });
+            while context.pending() {
+                context.iteration(false);
+            }
+        };
+        let adjustment = |key| {
+            let model = frame.model();
+            let row = model.rows.get(&key).unwrap();
+            let SettingControl::Adjustment(control) = &row.control else {
+                panic!("expected a numeric clock control");
+            };
+            control.widgets().spinbutton.adjustment()
+        };
+        let domain = |domain, current, min, max| NvidiaClockDomainOffset {
+            name: format!("Domain {domain}"),
+            domain,
+            freq: NvidiaClockOffset {
+                current: 200,
+                min: -500,
+                max: 500,
+            },
+            voltage: Some(NvidiaClockOffset { current, min, max }),
+        };
+        let table = NvidiaClocksTable {
+            clock_domain_offsets: vec![domain(1, 5, -50, 50), domain(2, -5, -25, 30)],
+            gpc_xbar_ratio: Some(NvidiaClockRatio {
+                current: 77,
+                default: 90,
+                min: 50,
+                max: 200,
+            }),
+            ..Default::default()
+        };
+        let stored = config::ClocksConfiguration {
+            max_core_clock: Some(2400),
+            max_memory_clock: Some(810),
+            mem_clock_offsets: [(0, -2000)].into(),
+            gpu_clock_offsets: [(0, 500)].into(),
+            clock_domain_offsets: [(1, 210), (2, 215)].into(),
+            clock_domain_voltage_offsets: [(1, 5), (2, -5), (20, 3)].into(),
+            xbar_ratio: Some(78),
+            ..Default::default()
+        };
+        load(table.clone());
+        let serialize = || frame.model().serialize(stored.clone()).clocks_configuration;
+        assert_eq!(serialize(), stored, "readback is not an edit");
+        let master = adjustment(ClocksSetting::MsvddMaster);
+        assert_eq!((master.lower(), master.upper()), (-25.0, 30.0));
+        master.set_value(-10.0);
+        adjustment(ClocksSetting::Clock(
+            ClockspeedType::ClockDomainVoltageOffset(2),
+        ))
+        .set_value(0.0);
+        adjustment(ClocksSetting::Clock(ClockspeedType::ClockDomainOffset(1))).set_value(250.0);
+        adjustment(ClocksSetting::Clock(ClockspeedType::XbarRatio)).set_value(84.0);
+        let mut expected = stored.clone();
+        expected.clock_domain_voltage_offsets.insert(1, -10);
+        expected.clock_domain_voltage_offsets.insert(2, 0);
+        expected.clock_domain_offsets.insert(1, 250);
+        expected.xbar_ratio = Some(84);
+        assert_eq!(serialize(), expected, "Apply before queued notifications");
+        // Change the master while it is live and queue a new load before
+        // GLib drains the old rows' change notifications.
+        master.set_value(20.0);
+        drop(master);
+        load(table);
+        assert_eq!(serialize(), stored, "an old edit affected a new load");
+        let fresh = adjustment(ClocksSetting::Clock(
+            ClockspeedType::ClockDomainVoltageOffset(2),
+        ));
+        assert_eq!(fresh.value(), -5.0);
+        load(NvidiaClocksTable {
+            clock_domain_offsets: vec![domain(1, -10, -50, -5), domain(2, 10, 5, 30)],
+            ..Default::default()
+        });
+        assert!(
+            frame
+                .model()
+                .rows
+                .get(&ClocksSetting::MsvddMaster)
+                .is_none()
+        );
+        assert_eq!(serialize(), stored);
+    }
+}
