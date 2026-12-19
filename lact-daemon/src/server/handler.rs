@@ -1,6 +1,7 @@
 use super::{
     gpu_controller::{DynGpuController, GpuController, common::fan_control::FanCurveExt},
     profiles::ProfileWatcherCommand,
+    restart::{self, Handoff},
     system::{self},
 };
 #[cfg(feature = "display-info")]
@@ -41,7 +42,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     fs::{self, File, Permissions},
     io::{BufWriter, Cursor, Write},
@@ -99,6 +100,13 @@ const CONFIG_RESET_CMDLINE_ARG: &str = "lact-reset";
 type ProfileHolds = Rc<RefCell<Vec<(u64, Rc<str>, mpsc::Sender<()>)>>>;
 type ProfileHoldSnapshot = Rc<RefCell<Option<(Option<Rc<str>>, bool)>>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cleanup {
+    Stop,
+    Restart,
+    ProfileSwitch,
+}
+
 enum GpuConfigReset {
     Clocks,
     Pmfw,
@@ -135,11 +143,12 @@ impl<'a> Handler {
     pub async fn new(
         config: Config,
         polkit_wrapper: Option<PolkitWrapper>,
+        handoff: Handoff,
     ) -> anyhow::Result<Self> {
         let base_path = drm_base_path();
         let pci_db = read_pci_db();
 
-        Self::with_base_path(&base_path, config, &pci_db, polkit_wrapper).await
+        Self::with_base_path(&base_path, config, &pci_db, polkit_wrapper, handoff).await
     }
 
     pub(crate) async fn with_base_path(
@@ -147,6 +156,7 @@ impl<'a> Handler {
         mut config: Config,
         pci_db: &Database,
         polkit_proxy: Option<PolkitWrapper>,
+        handoff: Handoff,
     ) -> anyhow::Result<Self> {
         let mut controllers = BTreeMap::new();
 
@@ -230,7 +240,7 @@ impl<'a> Handler {
             reload_tx: Rc::new(reload_tx),
         };
 
-        if let Err(err) = handler.apply_current_config().await {
+        if let Err(err) = handler.apply_startup(handoff).await {
             error!("could not apply config: {err:#}");
         }
 
@@ -253,6 +263,34 @@ impl<'a> Handler {
         }
 
         Ok(handler)
+    }
+
+    async fn apply_startup(&self, handoff: Handoff) -> anyhow::Result<()> {
+        if handoff.is_empty()
+            || !self
+                .config
+                .read()
+                .await
+                .daemon
+                .preserve_gpu_settings_on_restart
+        {
+            return self.apply_current_config().await;
+        }
+        let _operation = self.try_config_operation()?;
+        let config = self.config.read().await;
+        let controllers = self.gpu_controllers.read().await;
+        let mut resumed = HashSet::new();
+        for (id, state) in handoff {
+            if let Some(controller) = controllers.get(&id)
+                && controller.accept_restart_state(state)
+            {
+                info!("received restart state for {id}");
+                resumed.insert(id);
+            } else {
+                warn!("ignoring restart state for a missing or changed GPU {id}");
+            }
+        }
+        reconcile_controllers(&controllers, &config, false, &resumed).await
     }
 
     pub async fn apply_current_config(&self) -> anyhow::Result<()> {
@@ -1158,13 +1196,13 @@ impl<'a> Handler {
             }
         }
 
-        self.cleanup_controllers(true).await;
+        self.cleanup_controllers(Cleanup::ProfileSwitch).await;
         self.config.write().await.current_profile = name;
 
         let reconciled = {
             let config = self.config.read().await;
             let controllers = self.gpu_controllers.read().await;
-            reconcile_controllers(&controllers, &config, true).await
+            reconcile_controllers(&controllers, &config, true, &HashSet::new()).await
         };
 
         let hooks = async {
@@ -1566,13 +1604,48 @@ impl<'a> Handler {
         }
     }
 
-    pub async fn cleanup(&self) {
+    pub async fn shutdown(&self, restart: bool) {
+        self.shutdown_with(restart, restart::directory()).await;
+    }
+
+    async fn shutdown_with(&self, restart: bool, directory: Option<&Path>) {
         let _operation = self.config_operation.clone().lock_owned().await;
         if let Err(err) = timeout(PROFILE_WATCHER_EXIT_TIMEOUT, self.stop_profile_watcher()).await {
             error!("profile watcher cleanup timed out after {err}");
         }
 
-        self.cleanup_inner().await;
+        if restart
+            && self
+                .config
+                .read()
+                .await
+                .daemon
+                .preserve_gpu_settings_on_restart
+            && !self.reload_failed.get()
+        {
+            let states: Handoff = self
+                .gpu_controllers
+                .read()
+                .await
+                .iter()
+                .filter_map(|(id, gpu)| gpu.restart_state().map(|state| (id.clone(), state)))
+                .collect();
+            match directory
+                .context("Missing systemd restart directory")
+                .and_then(|path| restart::save(path, &states))
+            {
+                Ok(()) => info!(
+                    "preserving NVIDIA settings for restart ({} clock records)",
+                    states.len()
+                ),
+                Err(error) => error!(
+                    "could not save restart data: {error:#}. Leaving NVIDIA settings in place without a handoff"
+                ),
+            }
+            self.cleanup_controllers(Cleanup::Restart).await;
+        } else {
+            self.cleanup_inner().await;
+        }
     }
 
     async fn cleanup_inner(&self) {
@@ -1581,15 +1654,21 @@ impl<'a> Handler {
             release_all_fans(&controllers).await;
             return;
         }
-        self.cleanup_controllers(false).await;
+        self.cleanup_controllers(Cleanup::Stop).await;
     }
 
-    async fn cleanup_controllers(&self, profile_transition: bool) {
+    async fn cleanup_controllers(&self, kind: Cleanup) {
         let disable_clocks_cleanup = self.config.read().await.daemon.disable_clocks_cleanup;
 
         let controllers = self.gpu_controllers.read().await;
         for (id, controller) in controllers.iter() {
-            if profile_transition && controller.supports_incremental_profile_switch() {
+            if kind == Cleanup::Restart && controller.controller_type() == "nvidia" {
+                // Leave ownership and incomplete transactions with the helper.
+                // A manual PWM must never outlive its controlling loop.
+                release_fan_control(id, controller.as_ref()).await;
+                continue;
+            }
+            if kind == Cleanup::ProfileSwitch && controller.supports_incremental_profile_switch() {
                 continue;
             }
             if let Err(err) = controller.prepare_reset().await {
@@ -1684,13 +1763,14 @@ async fn apply_config_to_controllers(
     controllers: &BTreeMap<String, Box<dyn GpuController>>,
     config: &Config,
 ) -> anyhow::Result<()> {
-    reconcile_controllers(controllers, config, false).await
+    reconcile_controllers(controllers, config, false, &HashSet::new()).await
 }
 
 async fn reconcile_controllers(
     controllers: &BTreeMap<String, Box<dyn GpuController>>,
     config: &Config,
     profile_transition: bool,
+    resumed: &HashSet<String>,
 ) -> anyhow::Result<()> {
     let gpus = config.gpus()?;
     let mut failures = Vec::new();
@@ -1698,7 +1778,9 @@ async fn reconcile_controllers(
         let result = if let Some(gpu_config) = gpus.get(id) {
             debug!("applying config {gpu_config:#?} to controller {id}");
             controller.apply_config(gpu_config).await
-        } else if profile_transition && controller.supports_incremental_profile_switch() {
+        } else if resumed.contains(id)
+            || (profile_transition && controller.supports_incremental_profile_switch())
+        {
             // An omitted GPU needs defaults once, not a default Apply followed
             // by cleanup and another helper restore. Always stop its old fan loop.
             let result = controller.apply_config(&GpuConfig::default()).await;
@@ -3173,7 +3255,27 @@ mod runtime_config_reconciliation_tests {
 
     impl GpuController for ReloadProbe {
         fn controller_type(&self) -> &'static str {
-            "test"
+            "nvidia"
+        }
+        fn restart_state(&self) -> Option<restart::PreservedGpu> {
+            self.call("handoff");
+            Some(restart::PreservedGpu {
+                uuid: "GPU-a".into(),
+                clocks: Some(Default::default()),
+                recovery_required: false,
+                original_target: Some(83),
+            })
+        }
+        fn accept_restart_state(&self, state: restart::PreservedGpu) -> bool {
+            if !state.matches(Some("GPU-a")) {
+                return false;
+            }
+            self.call("resume");
+            true
+        }
+        fn restore_runtime_controls(&self) -> LocalBoxFuture<'_, anyhow::Result<()>> {
+            self.call("restore");
+            async { Ok(()) }.boxed_local()
         }
         fn controller_info(&self) -> &CommonControllerInfo {
             unreachable!("unexpected metadata query")
@@ -3246,6 +3348,150 @@ mod runtime_config_reconciliation_tests {
             calls: calls.clone(),
             panic_in,
         })
+    }
+
+    fn restart_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn restart_hands_off_only_after_confirmation_and_releases_fans() {
+        let dir = restart_dir();
+        let log = Rc::default();
+        let mut config = Config::default();
+        config.daemon.preserve_gpu_settings_on_restart = true;
+        config
+            .gpus_mut()
+            .unwrap()
+            .insert("gpu".into(), gpu_config(400.0));
+        let handler = handler_with(
+            config.clone(),
+            BTreeMap::from([("gpu".into(), reload_probe(&log, "reset"))]),
+        );
+        let pending = handler.config_operation.clone().lock_owned().await;
+        let mut shutdown = Box::pin(handler.shutdown_with(true, Some(dir.path())));
+        assert!(futures::poll!(shutdown.as_mut()).is_pending());
+        assert!(log.borrow().is_empty());
+        assert!(restart::take(dir.path()).unwrap().is_empty());
+        drop(pending);
+        shutdown.await;
+        assert_eq!(*log.borrow(), ["handoff", "fans"]);
+        let kept = restart::take(dir.path()).unwrap();
+        assert_eq!(kept["gpu"].original_target, Some(83));
+        assert!(restart::take(dir.path()).unwrap().is_empty());
+        let fresh = handler_with(
+            config,
+            BTreeMap::from([("gpu".into(), reload_probe(&log, "reset"))]),
+        );
+        fresh.apply_startup(kept).await.unwrap();
+        assert_eq!(*log.borrow(), ["handoff", "fans", "resume", "apply"]);
+        assert_eq!(
+            fresh.config.read().await.gpus().unwrap()["gpu"].power_cap,
+            Some(400.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_stop_and_disabled_restart_keep_full_cleanup() {
+        for (restart, enabled) in [(false, false), (true, false), (false, true)] {
+            let dir = restart_dir();
+            let calls = Rc::default();
+            let mut config = Config::default();
+            config.daemon.preserve_gpu_settings_on_restart = enabled;
+            let handler = handler_with(
+                config,
+                BTreeMap::from([("gpu".into(), reload_probe(&calls, "handoff"))]),
+            );
+            handler.shutdown_with(restart, Some(dir.path())).await;
+            assert_eq!(*calls.borrow(), ["prepare", "reset", "apply", "cleanup"]);
+            assert!(restart::take(dir.path()).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_cannot_trigger_a_shutdown_reset() {
+        let calls = Rc::default();
+        let mut config = Config::default();
+        config.daemon.preserve_gpu_settings_on_restart = true;
+        let handler = handler_with(
+            config,
+            BTreeMap::from([("gpu".into(), reload_probe(&calls, "reset"))]),
+        );
+        handler.shutdown_with(true, None).await;
+        assert_eq!(*calls.borrow(), ["handoff", "fans"]);
+    }
+
+    #[tokio::test]
+    async fn removed_profile_entry_only_resets_the_same_gpu() {
+        for (id, uuid, expected) in [
+            ("gpu", "GPU-a", vec!["resume", "apply", "fans"]),
+            ("gpu", "GPU-other", vec!["restore"]),
+            ("other", "GPU-a", vec!["restore"]),
+        ] {
+            let calls = Rc::default();
+            let mut config = Config::default();
+            config.daemon.preserve_gpu_settings_on_restart = true;
+            let handler = handler_with(
+                config,
+                BTreeMap::from([("gpu".into(), reload_probe(&calls, "reset"))]),
+            );
+            let kept = restart::PreservedGpu {
+                uuid: uuid.into(),
+                clocks: Some(Default::default()),
+                recovery_required: false,
+                original_target: None,
+            };
+            handler
+                .apply_startup(Handoff::from([(id.to_owned(), kept)]))
+                .await
+                .unwrap();
+            assert_eq!(*calls.borrow(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_startup_ignores_old_restart_data() {
+        let calls = Rc::default();
+        let handler = handler_with(
+            Config::default(),
+            BTreeMap::from([("gpu".into(), reload_probe(&calls, "resume"))]),
+        );
+        let kept = restart::PreservedGpu {
+            uuid: "GPU-a".into(),
+            clocks: Some(Default::default()),
+            recovery_required: false,
+            original_target: Some(82),
+        };
+        handler
+            .apply_startup(Handoff::from([("gpu".into(), kept)]))
+            .await
+            .unwrap();
+        assert_eq!(*calls.borrow(), ["restore"]);
+    }
+
+    #[tokio::test]
+    async fn explicit_reset_and_failed_reload_never_use_restart_handoff() {
+        let calls = Rc::default();
+        let mut config = Config::default();
+        config.daemon.preserve_gpu_settings_on_restart = true;
+        let handler = handler_with(
+            config,
+            BTreeMap::from([("gpu".into(), reload_probe(&calls, "handoff"))]),
+        );
+        handler.reset_config().await;
+        assert_eq!(*calls.borrow(), ["prepare", "reset", "apply", "cleanup"]);
+        calls.borrow_mut().clear();
+        handler
+            .config
+            .write()
+            .await
+            .daemon
+            .preserve_gpu_settings_on_restart = true;
+        handler.reload_failed.set(true);
+        handler.shutdown_with(true, None).await;
+        assert_eq!(*calls.borrow(), ["fans"]);
     }
 
     #[tokio::test]
@@ -3350,7 +3596,7 @@ mod runtime_config_reconciliation_tests {
         assert!(handler.generate_snapshot_device_info().await.is_empty());
         assert!(handler.generate_snapshot().await.is_err());
         assert_eq!(*calls.borrow(), ["apply", "fans"]);
-        handler.cleanup().await;
+        handler.shutdown(false).await;
         assert_eq!(*calls.borrow(), ["apply", "fans", "fans"]);
     }
 
@@ -3409,7 +3655,7 @@ mod runtime_config_reconciliation_tests {
             ]),
         );
         handler.reload_failed.set(true);
-        handler.cleanup().await;
+        handler.shutdown(false).await;
         assert_eq!(*calls.borrow(), ["fans", "fans"]);
     }
 
@@ -3572,7 +3818,7 @@ mod runtime_config_reconciliation_tests {
                         handler.reload_gpus_from(no_gpus.path()).await;
                         assert_eq!(*ok_log.borrow(), ["cleanup"]);
                     } else {
-                        tokio::time::timeout(Duration::from_secs(10), handler.cleanup())
+                        tokio::time::timeout(Duration::from_secs(10), handler.shutdown(false))
                             .await
                             .expect("shutdown cleanup must return to exit");
                         assert_eq!(*ok_log.borrow(), ["apply", "cleanup"]);

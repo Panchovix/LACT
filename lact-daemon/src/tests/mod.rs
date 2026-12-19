@@ -37,10 +37,15 @@ async fn snapshot_everything() {
                 device_dir.file_name().to_string_lossy()
             );
 
-            let handler =
-                Handler::with_base_path(&device_dir.path(), Config::default(), &pci_db, None)
-                    .await
-                    .unwrap();
+            let handler = Handler::with_base_path(
+                &device_dir.path(),
+                Config::default(),
+                &pci_db,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
 
             let device_info = handler
                 .generate_snapshot_device_info()
@@ -97,6 +102,7 @@ async fn apply_settings() {
                         Config::default(),
                         &pci_db,
                         None,
+                        Default::default(),
                     )
                     .await
                     .unwrap();

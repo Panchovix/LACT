@@ -109,6 +109,9 @@ pub struct NvidiaGpuController {
     clock_domain_offsets_written: Cell<bool>,
     xbar_ratio_written: Cell<bool>,
     runtime_controls: Option<RuntimeControls>,
+    restart_uuid: Option<String>,
+    missing_recovery_helper: Cell<bool>,
+    restart_clocks: RefCell<Option<lact_schema::config::ClocksConfiguration>>,
     applied_state: RefCell<apply_plan::AppliedState>,
     deferred_rails: RefCell<Option<RailDeferral>>,
     frequency_recovery_needed: Cell<bool>,
@@ -121,6 +124,7 @@ impl NvidiaGpuController {
         nvml: Rc<Nvml>,
         nvapi: Option<Rc<NvApi>>,
         runtime_helper: Option<crate::config::NvidiaRuntimeHelperConfig>,
+        preserve_on_restart: bool,
     ) -> anyhow::Result<Self> {
         let device = nvml
             .device_by_pci_bus_id(common.pci_slot_name.as_str())
@@ -180,11 +184,15 @@ impl NvidiaGpuController {
             .temperature_threshold(TemperatureThreshold::AcousticCurr)
             .ok();
 
+        let uuid = (runtime_helper.is_some() || preserve_on_restart)
+            .then(|| device.uuid().ok())
+            .flatten()
+            .filter(|uuid| !uuid.is_empty());
         let runtime_controls = runtime_helper.map(|config| {
             RuntimeControls::new(
                 config,
                 lact_schema::NvidiaRuntimeDevice {
-                    uuid: device.uuid().unwrap_or_default(),
+                    uuid: uuid.clone().unwrap_or_default(),
                     bdf: common.pci_slot_name.clone(),
                 },
             )
@@ -211,6 +219,9 @@ impl NvidiaGpuController {
             clock_domain_offsets_written: Cell::new(false),
             xbar_ratio_written: Cell::new(false),
             runtime_controls,
+            restart_uuid: uuid,
+            missing_recovery_helper: Cell::new(false),
+            restart_clocks: RefCell::new(None),
             applied_state: RefCell::new(apply_plan::AppliedState::default()),
             deferred_rails: RefCell::new(None),
             frequency_recovery_needed: Cell::new(false),
@@ -1706,6 +1717,10 @@ impl NvidiaGpuController {
     }
 
     async fn recover_runtime_controls(&self, explicit_restore: bool) -> anyhow::Result<()> {
+        ensure!(
+            !self.missing_recovery_helper.get(),
+            "Restore the NVIDIA runtime helper to recover the interrupted transaction"
+        );
         match &self.runtime_controls {
             Some(runtime) => {
                 runtime
@@ -1740,6 +1755,7 @@ impl NvidiaGpuController {
     }
 
     fn reset_clock_settings(&self, reset_boost: bool) -> anyhow::Result<()> {
+        self.restart_clocks.take();
         self.reset_frequency_basics(false)?;
         if self.clock_domain_offsets_written.get() {
             self.reset_clock_domain_offsets()
@@ -1759,6 +1775,10 @@ impl NvidiaGpuController {
     /// Resolve real recovery first. Ordinary rail unavailability defers only
     /// Rails and never prevents applying clocks, VRAM or the other groups.
     async fn prepare_runtime_controls(&self, config: &GpuConfig) -> anyhow::Result<PreparedRails> {
+        ensure!(
+            !self.missing_recovery_helper.get(),
+            "Restore the NVIDIA runtime helper to recover the interrupted transaction"
+        );
         let settings = config.nvidia_rail_controls.as_ref();
         let result = match &self.runtime_controls {
             Some(runtime) => {
@@ -1867,6 +1887,72 @@ impl GpuController for NvidiaGpuController {
     }
 
     fn supports_incremental_profile_switch(&self) -> bool {
+        true
+    }
+
+    fn restart_state(&self) -> Option<crate::server::restart::PreservedGpu> {
+        let recovery_required = self.missing_recovery_helper.get()
+            || self.frequency_recovery_needed.get()
+            || self
+                .runtime_controls
+                .as_ref()
+                .is_some_and(RuntimeControls::needs_restart_recovery);
+        Some(crate::server::restart::PreservedGpu {
+            uuid: self.restart_uuid.clone()?,
+            clocks: if self.device_lost.get() || recovery_required {
+                None
+            } else {
+                self.applied_state.borrow().restart_clocks()
+            },
+            recovery_required,
+            original_target: self.initial_target_temp.get(),
+        })
+    }
+
+    fn accept_restart_state(&self, state: crate::server::restart::PreservedGpu) -> bool {
+        if !state.matches(self.restart_uuid.as_deref()) {
+            return false;
+        }
+        if let Some(original) = state.original_target {
+            self.initial_target_temp.set(Some(original));
+        }
+        if state.recovery_required {
+            if let Some(runtime) = &self.runtime_controls {
+                runtime.require_restart_recovery();
+            } else {
+                self.missing_recovery_helper.set(true);
+            }
+            return false;
+        }
+        let Some(clocks) = state.clocks else {
+            return false;
+        };
+        // Retain reset responsibilities if the new profile removes an old
+        // setting, or if its first Apply fails before it reaches the clocks.
+        self.gpu_locked_clocks_attempted
+            .set(clocks.min_core_clock.is_some());
+        self.vram_locked_clocks_attempted
+            .set(clocks.min_memory_clock.is_some());
+        for (clock, offsets) in [
+            (Clock::Graphics, &clocks.gpu_clock_offsets),
+            (Clock::Memory, &clocks.mem_clock_offsets),
+        ] {
+            for pstate in offsets.keys() {
+                if let Ok(pstate) = PerformanceState::try_from(*pstate) {
+                    self.remember_offset_attempt(clock, pstate);
+                }
+            }
+        }
+        self.clock_domain_offsets_written.set(
+            !clocks.clock_domain_offsets.is_empty()
+                || !clocks.clock_domain_voltage_offsets.is_empty(),
+        );
+        self.vf_curve_written
+            .set(!clocks.nvidia_gpu_vf_curve.is_empty());
+        self.xbar_ratio_written.set(clocks.xbar_ratio.is_some());
+        self.voltage_boost_written
+            .set(clocks.voltage_boost.is_some());
+        self.restart_clocks.replace(Some(clocks));
         true
     }
 
@@ -2389,7 +2475,13 @@ impl GpuController for NvidiaGpuController {
                     .borrow_mut()
                     .invalidate(apply_plan::Group::Fans);
             }
-            let plan = self.applied_state.borrow().plan(config);
+            let plan = {
+                let state = self.applied_state.borrow();
+                match self.restart_clocks.take() {
+                    Some(previous) => state.restart_plan(config, &previous),
+                    None => state.plan(config),
+                }
+            };
             let mut transaction = None;
             // Groups that failed with a warning are retried by the next Apply.
             let mut deferred = Vec::new();

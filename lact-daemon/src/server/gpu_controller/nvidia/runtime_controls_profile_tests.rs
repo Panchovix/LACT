@@ -666,3 +666,34 @@ async fn metadata_detected_unknown_checkpoint_compensates_before_rollback_and_re
         Some("rolled_back")
     );
 }
+
+#[tokio::test]
+async fn preserved_recovery_does_not_degrade_to_an_outage_after_restart() {
+    let (dir, runtime) = profile_fake();
+    assert!(!runtime.needs_restart_recovery());
+    let transaction = runtime.stage(Some(&requested())).await.unwrap();
+    assert!(runtime.needs_restart_recovery());
+    let restarted = runtime.restarted();
+    restarted.require_restart_recovery();
+    fs::write(dir.path().join("mode"), "status_failure").unwrap();
+    let error = restarted
+        .prepare_apply(None, |_| panic!("no recovery proof"))
+        .await
+        .unwrap_err();
+    assert!(!is_unavailable(&error));
+    assert!(restarted.needs_restart_recovery());
+    assert!(!actions(&dir).iter().any(|action| action == "rollback"));
+    fs::write(dir.path().join("mode"), "").unwrap();
+    let mut discovered = false;
+    restarted
+        .prepare_apply(None, |unknown| {
+            discovered = unknown;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(discovered);
+    assert!(!restarted.needs_restart_recovery());
+    assert!(actions(&dir).iter().any(|action| action == "rollback"));
+    drop(transaction);
+}

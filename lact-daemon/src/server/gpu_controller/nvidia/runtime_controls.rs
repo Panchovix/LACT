@@ -512,6 +512,23 @@ impl RuntimeControls {
         }
     }
 
+    /// Transfer only the need for a fresh recovery check, never a write
+    /// permission, a transaction token or the previous helper's readings.
+    pub(super) fn needs_restart_recovery(&self) -> bool {
+        self.guard.recovery_outstanding.load(Ordering::SeqCst)
+            || self.guard.unreaped.load(Ordering::SeqCst)
+            || self
+                .pending
+                .try_lock()
+                .map_or(true, |pending| pending.is_some())
+    }
+
+    pub(super) fn require_restart_recovery(&self) {
+        self.guard
+            .recovery_outstanding
+            .store(true, Ordering::SeqCst);
+    }
+
     /// Another controller instance of the same GPU, as after a GPU reload.
     #[cfg(test)]
     fn reloaded(&self) -> Self {

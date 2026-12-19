@@ -69,6 +69,9 @@ pub struct Daemon {
     pub admin_group: Option<String>,
     #[serde(default)]
     pub disable_clocks_cleanup: bool,
+    /// Opt in to preserving NVIDIA settings across service restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_gpu_settings_on_restart: bool,
     pub disable_nvapi: Option<bool>,
     pub tcp_listen_address: Option<String>,
     pub metrics: Option<Metrics>,
@@ -130,6 +133,7 @@ impl Default for Daemon {
             admin_group: None,
             admin_groups: vec![],
             disable_clocks_cleanup: false,
+            preserve_gpu_settings_on_restart: false,
             tcp_listen_address: None,
             disable_nvapi: None,
             metrics: None,
@@ -540,6 +544,22 @@ mod tests {
         },
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn restart_preservation_is_opt_in_and_round_trips() {
+        let mut config: Config = serde_norway::from_str("daemon: {log_level: info}").unwrap();
+        assert!(!config.daemon.preserve_gpu_settings_on_restart);
+        assert!(
+            !serde_norway::to_string(&config)
+                .unwrap()
+                .contains("preserve_gpu_settings")
+        );
+        config.daemon.preserve_gpu_settings_on_restart = true;
+        let yaml = serde_norway::to_string(&config).unwrap();
+        let loaded: Config = serde_norway::from_str(&yaml).unwrap();
+        assert!(loaded.daemon.preserve_gpu_settings_on_restart);
+        assert!(!loaded.daemon.disable_clocks_cleanup);
+    }
 
     #[test]
     fn vf_curve_migrated_to_offsets() {

@@ -58,11 +58,14 @@ pub fn run() -> anyhow::Result<()> {
             .context("Invalid log level")?;
         tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
+        // Queue signals received during device discovery or the first Apply.
+        let signals =
+            SHUTDOWN_SIGNALS.map(|kind| signal(kind).expect("Could not listen to shutdown signal"));
         let server = Server::new(config).await?;
         let handler = server.handler.clone();
 
         tokio::task::spawn_local(listen_config_changes(handler.clone()));
-        tokio::task::spawn_local(listen_exit_signals(handler.clone()));
+        tokio::task::spawn_local(listen_exit_signals(handler.clone(), signals));
         tokio::task::spawn_local(listen_device_events(handler.clone()));
         tokio::task::spawn_local(suspend::listen_events(handler));
 
@@ -83,7 +86,7 @@ pub fn run_embedded(stream: StdUnixStream) -> anyhow::Result<()> {
         .expect("Could not initialize tokio runtime");
     rt.block_on(async {
         let config = Config::default();
-        let handler = Handler::new(config, None).await?;
+        let handler = Handler::new(config, None, server::restart::Handoff::new()).await?;
         let stream = UnixStream::try_from(stream)?;
         let ctx = ClientContext::default();
 
@@ -91,15 +94,19 @@ pub fn run_embedded(stream: StdUnixStream) -> anyhow::Result<()> {
     })
 }
 
-async fn listen_exit_signals(handler: Handler) {
-    let mut signals = SHUTDOWN_SIGNALS
-        .map(|signal_kind| signal(signal_kind).expect("Could not listen to shutdown signal"));
+async fn listen_exit_signals(
+    handler: Handler,
+    mut signals: [tokio::signal::unix::Signal; SHUTDOWN_SIGNALS.len()],
+) {
     let signal_futures = signals.iter_mut().map(|signal| Box::pin(signal.recv()));
-    select_all(signal_futures).await;
+    let (_, index, _) = select_all(signal_futures).await;
+    // The native service reserves SIGHUP for systemd restart jobs.
+    let restart =
+        SHUTDOWN_SIGNALS[index] == SignalKind::hangup() && server::restart::directory().is_some();
 
     info!("cleaning up and shutting down...");
     async {
-        handler.cleanup().await;
+        handler.shutdown(restart).await;
         socket::cleanup();
     }
     .instrument(debug_span!("shutdown_cleanup"))

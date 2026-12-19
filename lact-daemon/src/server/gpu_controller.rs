@@ -119,6 +119,15 @@ pub trait GpuController {
         false
     }
 
+    /// Ownership hints only. Participating controllers still reapply the saved profile.
+    fn restart_state(&self) -> Option<super::restart::PreservedGpu> {
+        None
+    }
+
+    fn accept_restart_state(&self, _state: super::restart::PreservedGpu) -> bool {
+        false
+    }
+
     fn get_stats(&self, gpu_config: Option<&GpuConfig>) -> DeviceStats;
 
     fn get_clocks_info(&self, gpu_config: Option<&GpuConfig>) -> anyhow::Result<ClocksInfo>;
@@ -396,6 +405,7 @@ pub(crate) fn init_controller(
                     nvml,
                     nvapi.clone(),
                     config.daemon.nvidia_runtime.clone(),
+                    config.daemon.preserve_gpu_settings_on_restart,
                 )
                 .map(|controller| Box::new(controller) as DynGpuController)
             });

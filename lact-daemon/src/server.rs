@@ -5,6 +5,7 @@ pub mod handler;
 mod metrics;
 mod opencl;
 mod profiles;
+pub(crate) mod restart;
 mod vulkan;
 
 use self::handler::Handler;
@@ -55,7 +56,8 @@ impl Server {
             })
             .ok();
 
-        let handler = Handler::new(config, polkit_wrapper).await?;
+        let handoff = restart::consume();
+        let handler = Handler::new(config, polkit_wrapper, handoff).await?;
 
         socket::set_permissions(&socket_path, &handler.config.read().await.daemon)
             .await

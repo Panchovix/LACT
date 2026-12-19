@@ -24,6 +24,9 @@ daemon:
   # Can be used to work around a few very specific issues with 
   # some settings not applying on AMD GPUs.
   disable_clocks_cleanup: false
+  # Preserve NVIDIA settings during an explicit native systemd restart.
+  # See "Preserving NVIDIA settings on restart" below for unit requirements.
+  preserve_gpu_settings_on_restart: false
   # Disables fetching of additional information through NvAPI on Nvidia GPUs.
   # Not set by default.
   disable_nvapi: false
@@ -277,6 +280,58 @@ current_profile: vkcube
 auto_switch_profiles: true
 ```
 
+
+## Preserving NVIDIA settings on restart
+
+Set `daemon.preserve_gpu_settings_on_restart: true` in the existing daemon
+section to opt in. The default is false. This option covers the NVIDIA
+controllers of the native systemd service. AMD and Intel keep their usual
+cleanup. Both the service dialog's Restart button and `systemctl restart lactd`
+request a restart job. Stop followed by Start is a normal shutdown and a cold
+start. Explicit resets, profile switches, GPU reloads and detach keep their
+existing behavior. `disable_clocks_cleanup` alone still allows a default Apply
+on shutdown.
+
+Install the matching binary and [service unit](../res/lactd.service) together.
+For a custom unit, include the five settings from its `[Service]` section:
+
+```ini
+RestartKillSignal=SIGHUP
+KillMode=mixed
+RuntimeDirectory=lactd-restart
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+```
+
+Use a maintenance window for the initial upgrade. Stop the old daemon before
+editing its watched configuration. Install the new version, set the option,
+run `systemctl daemon-reload` and start the service. Only a subsequent restart
+can benefit from a handoff. The previous binary still performs its normal
+cleanup when it exits. Verify the loaded unit with
+`systemctl show lactd -p RestartKillSignal -p KillMode -p RuntimeDirectory -p RuntimeDirectoryPreserve`.
+Expect signal 1 (SIGHUP), mixed, lactd-restart and restart. The unit reserves
+SIGHUP for this purpose. Sending that signal directly is not a service restart.
+
+On a preserved restart LACT waits for pending confirmation or revert and stops
+the profile watcher. It stops fan loops and attempts to return fans to automatic
+control until the next daemon takes over. It leaves power limits, clocks, boost,
+thermal targets and managed rail settings in place on exit. If the next start
+fails, they may remain in effect without a running daemon.
+
+The new process consumes a private, single-use file under `/run/lactd-restart`.
+It checks the full PCI ID and NVIDIA UUID, preserves the original thermal target
+and remembers which clock settings may require a later reset. It still applies
+the saved configuration, including fan control, and runs the usual helper
+checks before changing settings. A clean match of the previous and requested
+clock configuration skips the initial clock reset. A change of clocks or the
+removal of a previously configured GPU entry can require resetting those
+settings. A lost, missing or invalid handoff follows normal startup behavior.
+A pending helper recovery takes precedence over the shortcut.
+
+Check the journal for `preserving NVIDIA settings for restart` and
+`received restart state`. This is a best-effort transition. The driver may
+change its state independently and the new process can still issue writes.
+It does not guarantee workload stability or preserve settings across a reboot.
 
 ## Optional NVIDIA rail controls
 

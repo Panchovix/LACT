@@ -106,6 +106,7 @@ pub(super) enum Step {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ApplyPlan {
     groups: u8,
+    reset_clocks: bool,
 }
 
 impl ApplyPlan {
@@ -124,7 +125,7 @@ impl ApplyPlan {
     /// The clock reset and voltage-coupled groups, in the order they are written.
     pub(super) fn voltage_steps(self) -> Vec<Step> {
         let mut steps = Vec::new();
-        if self.includes(Group::Clocks) {
+        if self.includes(Group::Clocks) && self.reset_clocks {
             steps.push(Step::ResetClocks);
         }
         for group in Group::VOLTAGE_COUPLED {
@@ -158,6 +159,7 @@ impl AppliedState {
     pub(super) fn plan(&self, desired: &GpuConfig) -> ApplyPlan {
         let mut plan = ApplyPlan {
             groups: self.uncertain,
+            reset_clocks: true,
         };
         for group in Group::ALL {
             if self
@@ -179,6 +181,34 @@ impl AppliedState {
             plan.groups |= Group::Rails.bit();
         }
         plan
+    }
+
+    /// A new process never treats a handoff as proof of applied settings.
+    /// Keep all first-apply groups, including the helper, but avoid the zero
+    /// transition when the previous process left the same clocks in place.
+    pub(super) fn restart_plan(
+        &self,
+        desired: &GpuConfig,
+        previous: &lact_schema::config::ClocksConfiguration,
+    ) -> ApplyPlan {
+        let mut plan = self.plan(desired);
+        if self.last_successful.is_none()
+            && self.uncertain == 0
+            && &desired.clocks_configuration == previous
+        {
+            plan.reset_clocks = false;
+        }
+        plan
+    }
+
+    pub(super) fn restart_clocks(&self) -> Option<lact_schema::config::ClocksConfiguration> {
+        let applied = self.last_successful.as_ref()?;
+        // Deferred rails are independently re-probed. A helper outage alone
+        // does not make confirmed frequency offsets uncertain.
+        if self.uncertain & (Group::Clocks.bit() | Group::Boost.bit()) != 0 {
+            return None;
+        }
+        Some(applied.clocks_configuration.clone())
     }
 
     pub(super) fn attempted(&mut self, group: Group) {
@@ -289,6 +319,56 @@ mod tests {
             .into_iter()
             .filter(|group| plan.includes(*group))
             .collect()
+    }
+
+    #[test]
+    fn restart_preserves_matching_clocks_but_rechecks_all_groups() {
+        let mut profile = configured();
+        let clocks = &mut profile.clocks_configuration;
+        clocks.min_core_clock = Some(180);
+        clocks.max_core_clock = Some(2930);
+        clocks.mem_clock_offsets.insert(0, -2000);
+        clocks.gpu_clock_offsets.insert(0, 905);
+        clocks.clock_domain_offsets.insert(1, 450);
+        clocks.xbar_ratio = Some(90);
+        let mut old = AppliedState::default();
+        old.complete(&profile);
+        let kept = old.restart_clocks().unwrap();
+        let mut next = AppliedState::default();
+        let plan = next.restart_plan(&profile, &kept);
+        assert_eq!(groups(plan), Group::ALL);
+        assert_eq!(
+            plan.voltage_steps(),
+            [
+                Step::Apply(Group::Boost),
+                Step::Apply(Group::Rails),
+                Step::Apply(Group::Clocks)
+            ]
+        );
+        let changed = GpuConfig::default();
+        assert!(
+            next.restart_plan(&changed, &kept)
+                .steps()
+                .contains(&Step::ResetClocks)
+        );
+        // Recovery takes precedence even if the profile is still identical.
+        next.invalidate(Group::Clocks);
+        assert!(
+            next.restart_plan(&profile, &kept)
+                .steps()
+                .contains(&Step::ResetClocks)
+        );
+        next.complete(&profile);
+        assert!(next.plan(&changed).steps().contains(&Step::ResetClocks));
+        old.complete_with_deferred(&profile, &[Group::Rails]);
+        assert_eq!(old.restart_clocks().as_ref(), Some(&kept));
+        assert!(
+            AppliedState::default()
+                .restart_plan(&profile, &kept)
+                .includes(Group::Rails)
+        );
+        old.attempted(Group::Clocks);
+        assert!(old.restart_clocks().is_none());
     }
 
     #[test]
