@@ -215,7 +215,11 @@ gpus:
 
     # Clockspeed offset values in MHz for the clock domains Nvidia does not expose
     # through its normal interface, keyed by domain id: 1 is XBAR, 2 is SYS and
-    # 20 is NVD. Only the domains the card reports as adjustable are accepted.
+    # 20 is the power domain. Only adjustable domains are accepted.
+    # Upstream nvidia_clock_domains fields (xbar_clock_offset, sys_clock_offset,
+    # xbar_voltage_offset and sys_voltage_offset) also load into the maps below.
+    # Explicit map entries take priority, even when zero. Saving uses only maps.
+    # The driver echoes offsets, which does not measure physical rail voltage.
     clock_domain_offsets:
       1: 500
     # Voltage offset values in mV for those same domains, keyed by domain id.

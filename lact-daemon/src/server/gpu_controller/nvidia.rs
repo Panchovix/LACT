@@ -634,7 +634,12 @@ impl NvidiaGpuController {
 
             offsets.push(ClockDomainOffset {
                 domain: *domain,
-                freq_offset_khz: freq_offsets.get(domain).copied().unwrap_or(0) * 1000,
+                freq_offset_khz: freq_offsets
+                    .get(domain)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_mul(1000)
+                    .context("Clock domain offset overflows kHz")?,
                 msvdd_offset_uv: voltage_offset_mv * 1000,
             });
         }
@@ -644,8 +649,8 @@ impl NvidiaGpuController {
         }
 
         debug!("applying clock domain offsets: {offsets:?}");
-        handle.set_clock_domain_offsets(&offsets)?;
         self.clock_domain_offsets_written.set(true);
+        handle.set_clock_domain_offsets(&offsets)?;
 
         Ok(())
     }
@@ -659,7 +664,10 @@ impl NvidiaGpuController {
         let offsets = handle
             .get_clock_domains()?
             .into_iter()
-            .filter(|state| NvGpuClockDomainId::from_id(state.domain).is_some())
+            .filter(|state| {
+                NvGpuClockDomainId::from_id(state.domain).is_some()
+                    && (state.freq_offset_khz != 0 || state.msvdd_offset_uv != 0)
+            })
             .map(|state| ClockDomainOffset {
                 domain: state.domain,
                 freq_offset_khz: 0,

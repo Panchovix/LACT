@@ -298,48 +298,32 @@ impl DriverHandle {
         Ok(domains)
     }
 
-    /// Applies frequency and MSVDD offsets to the given clock domains.
-    ///
-    /// The RM control writes the whole domain group in one transaction, so the
-    /// current block is read back first and domains that were not requested keep
-    /// their existing values.
+    /// Read all available entries, write only changed slots and verify CONTROL.
+    /// The readback confirms driver state, not the physical rail voltage.
     pub fn set_clock_domain_offsets(&self, offsets: &[ClockDomainOffset]) -> anyhow::Result<()> {
+        if offsets.is_empty() {
+            return Ok(());
+        }
         let mut info: ClkDomainsInfoParams = unsafe { mem::zeroed() };
         unsafe {
             self.query_rm_control(NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO, &mut info)?;
         }
-
         let mut control = self.get_clock_domains_control(info.domain_mask)?;
-
-        for offset in offsets {
-            let index = (0..CLK_DOMAIN_COUNT)
-                .filter(|index| info.domain_mask & (1 << index) != 0)
-                .find(|index| info.domains[*index].domain_bit == 1 << offset.domain)
-                .with_context(|| format!("GPU has no clock domain {}", offset.domain))?;
-
-            let (min_mhz, max_mhz) = info.domains[index]
-                .offset_range_mhz()
-                .with_context(|| format!("Clock domain {} is not adjustable", offset.domain))?;
-
-            let requested_mhz = offset.freq_offset_khz / 1000;
-            if requested_mhz < min_mhz || requested_mhz > max_mhz {
-                bail!(
-                    "Clock offset {requested_mhz}MHz is outside of the range \
-                     {min_mhz}..{max_mhz} of domain {}",
-                    offset.domain,
-                );
-            }
-
-            let entry = &mut control.domains[index];
-            entry.freq_offset_mode = FREQ_OFFSET_MODE_KHZ;
-            entry.freq_offset_khz = offset.freq_offset_khz;
-            entry.voltage_offsets_uv[MSVDD_RAIL_INDEX] = offset.msvdd_offset_uv;
+        control.prepare_offsets(&info, offsets)?;
+        if control.domain_mask == 0 {
+            return Ok(());
         }
 
+        // RM may change the in/out buffer. Compare with the original request.
+        let mut request = control;
         unsafe {
-            self.query_rm_control(NV2080_CTRL_CMD_CLK_CLK_DOMAINS_SET_CONTROL, &mut control)
+            self.query_rm_control(NV2080_CTRL_CMD_CLK_CLK_DOMAINS_SET_CONTROL, &mut request)
                 .context("Could not apply clock domain offsets")?;
         }
+        let actual = self
+            .get_clock_domains_control(info.domain_mask)
+            .context("Could not verify clock domain offsets")?;
+        control.verify_offsets(&info, &actual)?;
 
         Ok(())
     }
@@ -521,6 +505,77 @@ struct ClkDomainsControlParams {
     domains: [ClkDomainControl; CLK_DOMAIN_COUNT],
 }
 
+impl ClkDomainsControlParams {
+    fn prepare_offsets(
+        &mut self,
+        info: &ClkDomainsInfoParams,
+        offsets: &[ClockDomainOffset],
+    ) -> anyhow::Result<()> {
+        let mut changed = 0;
+        for offset in offsets {
+            let domain = offset.domain;
+            let bit = 1_u32
+                .checked_shl(domain)
+                .context("Invalid clock domain id")?;
+            let index = (0..CLK_DOMAIN_COUNT)
+                .find(|&i| info.domain_mask & (1 << i) != 0 && info.domains[i].domain_bit == bit)
+                .with_context(|| format!("GPU has no clock domain {domain}"))?;
+            let slot = 1 << index;
+            ensure!(
+                self.domain_mask & slot != 0,
+                "Missing control for clock domain {domain}"
+            );
+            let (min, max) = info.domains[index]
+                .offset_range_mhz()
+                .with_context(|| format!("Clock domain {domain} is not adjustable"))?;
+            ensure!(
+                (i64::from(min) * 1000..=i64::from(max) * 1000)
+                    .contains(&i64::from(offset.freq_offset_khz)),
+                "Clock offset {}kHz is outside {min}..{max} MHz for domain {domain}",
+                offset.freq_offset_khz,
+            );
+            let entry = &mut self.domains[index];
+            if entry.freq_offset_khz == offset.freq_offset_khz
+                && entry.voltage_offsets_uv[MSVDD_RAIL_INDEX] == offset.msvdd_offset_uv
+            {
+                continue;
+            }
+            entry.freq_offset_mode = FREQ_OFFSET_MODE_KHZ;
+            entry.freq_offset_khz = offset.freq_offset_khz;
+            entry.voltage_offsets_uv[MSVDD_RAIL_INDEX] = offset.msvdd_offset_uv;
+            changed |= slot;
+        }
+        self.domain_mask = changed;
+        Ok(())
+    }
+
+    fn verify_offsets(&self, info: &ClkDomainsInfoParams, actual: &Self) -> anyhow::Result<()> {
+        for i in 0..CLK_DOMAIN_COUNT {
+            if self.domain_mask & (1 << i) == 0 {
+                continue;
+            }
+            let domain = info.domains[i].domain_bit.trailing_zeros();
+            ensure!(
+                actual.domain_mask & (1 << i) != 0,
+                "Missing readback for clock domain {domain}"
+            );
+            let expected = &self.domains[i];
+            let observed = &actual.domains[i];
+            ensure!(
+                expected.freq_offset_khz == observed.freq_offset_khz
+                    && expected.voltage_offsets_uv[MSVDD_RAIL_INDEX]
+                        == observed.voltage_offsets_uv[MSVDD_RAIL_INDEX],
+                "Clock domain {domain} requested {} kHz and {} uV, driver reported {} kHz and {} uV",
+                expected.freq_offset_khz,
+                expected.voltage_offsets_uv[MSVDD_RAIL_INDEX],
+                observed.freq_offset_khz,
+                observed.voltage_offsets_uv[MSVDD_RAIL_INDEX],
+            );
+        }
+        Ok(())
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ClkDomainControl {
@@ -532,6 +587,115 @@ struct ClkDomainControl {
     /// Per-rail voltage offsets in microvolts. Index [`MSVDD_RAIL_INDEX`] is MSVDD.
     voltage_offsets_uv: [i32; 4],
     _reserved_3: [u8; 0x20],
+}
+
+#[cfg(test)]
+mod clock_domain_tests {
+    use super::*;
+
+    fn fixture() -> (
+        ClkDomainsInfoParams,
+        ClkDomainsControlParams,
+        ClockDomainOffset,
+    ) {
+        // These ABI structs contain only integers. Simulate two sparse slots.
+        let mut info: ClkDomainsInfoParams = unsafe { mem::zeroed() };
+        let mut control: ClkDomainsControlParams = unsafe { mem::zeroed() };
+        info.domain_mask = (1 << 5) | (1 << 13);
+        control.domain_mask = info.domain_mask;
+        for (slot, id) in [(5, 2), (13, 1)] {
+            let entry = &mut info.domains[slot];
+            entry.obj_type = CLK_DOMAIN_TYPE_35;
+            entry.domain_bit = 1 << id;
+            let start = RANGE_OFFSET_35 - mem::offset_of!(ClkDomainInfo, tail);
+            entry.tail[start..start + 2].copy_from_slice(&(-1000_i16).to_le_bytes());
+            entry.tail[start + 2..start + 6].copy_from_slice(&1000_i32.to_le_bytes());
+        }
+        let offset = ClockDomainOffset {
+            domain: 1,
+            freq_offset_khz: 450_000,
+            msvdd_offset_uv: -10_000,
+        };
+        (info, control, offset)
+    }
+
+    #[test]
+    fn mask_selects_changed_slots_and_keeps_other_rails() {
+        let (info, mut control, offset) = fixture();
+        control.domains[5].freq_offset_khz = 450_000;
+        control.domains[5].voltage_offsets_uv[1] = -10_000;
+        control.domains[13].voltage_offsets_uv[0] = 22_000;
+        let same = ClockDomainOffset {
+            domain: 2,
+            ..offset
+        };
+        control.prepare_offsets(&info, &[same, offset]).unwrap();
+        assert_eq!(control.domain_mask, 1 << 13);
+        assert_eq!(
+            control.domains[13].voltage_offsets_uv,
+            [22_000, -10_000, 0, 0]
+        );
+        assert_eq!(control.domains[13].freq_offset_khz, 450_000);
+        control.domain_mask = info.domain_mask;
+        control.prepare_offsets(&info, &[same, offset]).unwrap();
+        assert_eq!(control.domain_mask, 0);
+    }
+
+    #[test]
+    fn reset_skips_zero_slots_and_checks_frequency_and_voltage() {
+        let (info, mut control, mut offset) = fixture();
+        control.domains[13].voltage_offsets_uv[1] = -5_000;
+        offset.msvdd_offset_uv = 0;
+        offset.freq_offset_khz = 0;
+        control
+            .prepare_offsets(
+                &info,
+                &[
+                    offset,
+                    ClockDomainOffset {
+                        domain: 2,
+                        ..offset
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(control.domain_mask, 1 << 13);
+        let mut actual = control;
+        actual.domain_mask = info.domain_mask;
+        actual.domains[5].freq_offset_khz = 20_000;
+        control.verify_offsets(&info, &actual).unwrap();
+        actual.domains[13].voltage_offsets_uv[1] = -5_000;
+        assert!(control.verify_offsets(&info, &actual).is_err());
+        actual.domains[13].voltage_offsets_uv[1] = 0;
+        actual.domains[13].freq_offset_khz = 1;
+        assert!(control.verify_offsets(&info, &actual).is_err());
+        actual.domains[13].freq_offset_khz = 0;
+        actual.domain_mask = 1 << 5;
+        assert!(control.verify_offsets(&info, &actual).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_or_unreadable_domains_before_writing() {
+        let (info, mut control, offset) = fixture();
+        for invalid in [
+            ClockDomainOffset {
+                domain: 32,
+                ..offset
+            },
+            ClockDomainOffset {
+                domain: 20,
+                ..offset
+            },
+            ClockDomainOffset {
+                freq_offset_khz: 1_000_001,
+                ..offset
+            },
+        ] {
+            assert!(control.prepare_offsets(&info, &[invalid]).is_err());
+        }
+        control.domain_mask = 1 << 5;
+        assert!(control.prepare_offsets(&info, &[offset]).is_err());
+    }
 }
 
 // The RM validates the parameter size, so a layout mistake would corrupt the
