@@ -320,19 +320,25 @@ thermal targets and managed rail settings in place on exit. If the next start
 fails, they may remain in effect without a running daemon.
 
 The new process consumes a private, single-use file under `/run/lactd-restart`.
-It checks the full PCI ID and NVIDIA UUID, preserves the original thermal target
-and remembers which clock settings may require a later reset. It still applies
-the saved configuration, including fan control, and runs the usual helper
-checks before changing settings. A clean match of the previous and requested
-clock configuration skips the initial clock reset. A change of clocks or the
-removal of a previously configured GPU entry can require resetting those
-settings. A lost, missing or invalid handoff follows normal startup behavior.
-A pending helper recovery takes precedence over the shortcut.
+It matches the full PCI ID and NVIDIA UUID, remembers the original thermal
+target, and compares the last successfully applied clocks with the saved
+profile. When they match, LACT skips both the clock reset and the clock
+writes. This covers GPU and memory locks, P-state offsets, the GPU V/F curve,
+domain offsets and the XBAR ratio. The GUI can display the inherited locks
+and offsets from the previous process without writing them again.
+
+Fan control, power, thermal settings, voltage boost and the rail helper still
+run through their usual startup checks and can issue writes. A change to one
+of those groups alone does not require rewriting clocks. Changing or removing
+clock settings can require a reset. Missing, invalid or uncertain clock state
+uses the normal startup path. Pending helper recovery takes precedence.
 
 Check the journal for `preserving NVIDIA settings for restart` and
-`received restart state`. This is a best-effort transition. The driver may
-change its state independently and the new process can still issue writes.
-It does not guarantee workload stability or preserve settings across a reboot.
+`received restart state`. At debug level, `keeping NVIDIA clocks unchanged`
+identifies each Apply that skips clock operations. LACT relies on the
+previous process's successful writes. It cannot detect every external driver
+change during the restart. This option does not guarantee workload stability
+or preserve settings across a reboot.
 
 ## Optional NVIDIA rail controls
 
@@ -457,8 +463,8 @@ a rail-only change likewise preserves those groups. Power cap, PowerMizer, fan
 and target-temperature settings are applied first: they do not depend on rail
 policies, so a later rail or clock failure cannot leave them unapplied. Clock
 changes still perform the necessary clock reset, then prepare voltage boost and
-rail policies before applying the new clock settings. Startup, controller reload
-and explicit resets invalidate the relevant cached state. Only a fully
+rail policies before applying the new clock settings. Cold startup, controller
+reload and explicit resets invalidate the relevant cached state. Only a fully
 successful group updates its cached baseline, so a failed or deferred group
 cannot turn restoration of the previous configuration into a skipped operation. Releasing
 rail controls still checks the provider's durable ownership even when the local

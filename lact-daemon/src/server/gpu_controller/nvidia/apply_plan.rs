@@ -3,7 +3,7 @@ use super::{
     driver::{ClockDomainOffset, ClockDomainState},
     nvapi::NvGpuClockDomainId,
 };
-use lact_schema::config::GpuConfig;
+use lact_schema::config::{ClocksConfiguration, GpuConfig};
 use std::cell::Cell;
 
 /// Preserve freshly read voltage demand while removing only frequency offsets.
@@ -106,7 +106,6 @@ pub(super) enum Step {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ApplyPlan {
     groups: u8,
-    reset_clocks: bool,
 }
 
 impl ApplyPlan {
@@ -125,7 +124,7 @@ impl ApplyPlan {
     /// The clock reset and voltage-coupled groups, in the order they are written.
     pub(super) fn voltage_steps(self) -> Vec<Step> {
         let mut steps = Vec::new();
-        if self.includes(Group::Clocks) && self.reset_clocks {
+        if self.includes(Group::Clocks) {
             steps.push(Step::ResetClocks);
         }
         for group in Group::VOLTAGE_COUPLED {
@@ -159,7 +158,6 @@ impl AppliedState {
     pub(super) fn plan(&self, desired: &GpuConfig) -> ApplyPlan {
         let mut plan = ApplyPlan {
             groups: self.uncertain,
-            reset_clocks: true,
         };
         for group in Group::ALL {
             if self
@@ -183,25 +181,22 @@ impl AppliedState {
         plan
     }
 
-    /// A new process never treats a handoff as proof of applied settings.
-    /// Keep all first-apply groups, including the helper, but avoid the zero
-    /// transition when the previous process left the same clocks in place.
-    pub(super) fn restart_plan(
-        &self,
-        desired: &GpuConfig,
-        previous: &lact_schema::config::ClocksConfiguration,
-    ) -> ApplyPlan {
-        let mut plan = self.plan(desired);
-        if self.last_successful.is_none()
-            && self.uncertain == 0
-            && &desired.clocks_configuration == previous
-        {
-            plan.reset_clocks = false;
+    /// Seed only the clock group from the previous controller. All other
+    /// groups still need a first Apply, even when their requested values are
+    /// defaults. An unrelated failure must not lose the inherited clocks.
+    pub(super) fn resume_clocks(&mut self, clocks: ClocksConfiguration) {
+        self.last_successful = Some(GpuConfig {
+            clocks_configuration: clocks,
+            ..Default::default()
+        });
+        for group in Group::ALL {
+            if group != Group::Clocks {
+                self.invalidate(group);
+            }
         }
-        plan
     }
 
-    pub(super) fn restart_clocks(&self) -> Option<lact_schema::config::ClocksConfiguration> {
+    pub(super) fn restart_clocks(&self) -> Option<ClocksConfiguration> {
         let applied = self.last_successful.as_ref()?;
         // Deferred rails are independently re-probed. A helper outage alone
         // does not make confirmed frequency offsets uncertain.
@@ -322,11 +317,15 @@ mod tests {
     }
 
     #[test]
-    fn restart_preserves_matching_clocks_but_rechecks_all_groups() {
+    fn restart_skips_matching_clocks_but_restores_fans_and_rechecks_rails() {
         let mut profile = configured();
         let clocks = &mut profile.clocks_configuration;
         clocks.min_core_clock = Some(180);
         clocks.max_core_clock = Some(2930);
+        clocks.min_memory_clock = Some(405);
+        clocks.max_memory_clock = Some(810);
+        clocks.clock_domain_voltage_offsets.insert(2, -5);
+        clocks.nvidia_gpu_vf_curve.insert(3, Default::default());
         clocks.mem_clock_offsets.insert(0, -2000);
         clocks.gpu_clock_offsets.insert(0, 905);
         clocks.clock_domain_offsets.insert(1, 450);
@@ -335,40 +334,95 @@ mod tests {
         old.complete(&profile);
         let kept = old.restart_clocks().unwrap();
         let mut next = AppliedState::default();
-        let plan = next.restart_plan(&profile, &kept);
-        assert_eq!(groups(plan), Group::ALL);
+        next.resume_clocks(kept.clone());
+        let plan = next.plan(&profile);
         assert_eq!(
-            plan.voltage_steps(),
+            plan.steps(),
             [
+                Step::Apply(Group::PowerCap),
+                Step::Apply(Group::PowerMizer),
+                Step::Apply(Group::Fans),
+                Step::Apply(Group::Thermal),
+                Step::Apply(Group::Boost),
+                Step::Apply(Group::Rails),
+            ]
+        );
+        let changed = GpuConfig::default();
+        assert!(next.plan(&changed).steps().contains(&Step::ResetClocks));
+        // Recovery takes precedence even if the profile is still identical.
+        next.invalidate(Group::Clocks);
+        assert!(next.plan(&profile).steps().contains(&Step::ResetClocks));
+        next.complete(&profile);
+        assert!(next.plan(&changed).steps().contains(&Step::ResetClocks));
+        old.complete_with_deferred(&profile, &[Group::Rails]);
+        assert_eq!(old.restart_clocks().as_ref(), Some(&kept));
+        let mut retry = AppliedState::default();
+        retry.resume_clocks(kept);
+        assert!(retry.plan(&profile).includes(Group::Rails));
+        assert!(!retry.plan(&profile).includes(Group::Clocks));
+        old.attempted(Group::Clocks);
+        assert!(old.restart_clocks().is_none());
+    }
+
+    #[test]
+    fn restart_keeps_vram_locks_across_retries_and_non_clock_edits() {
+        let mut profile = configured();
+        profile.clocks_configuration.min_memory_clock = Some(405);
+        profile.clocks_configuration.max_memory_clock = Some(810);
+        profile
+            .clocks_configuration
+            .mem_clock_offsets
+            .insert(0, -2000);
+        let mut state = AppliedState::default();
+        state.resume_clocks(profile.clocks_configuration.clone());
+        profile.power_cap = Some(230.0);
+        profile.clocks_configuration.voltage_boost = Some(25);
+        profile.nvidia_rail_controls = None;
+        let initial = state.plan(&profile);
+        assert!(initial.includes(Group::Boost));
+        assert!(initial.includes(Group::Rails));
+        assert!(!initial.includes(Group::Clocks));
+        // Failure before completing the initial Apply must not cause a
+        // second lock write on retry.
+        state.attempted(Group::PowerCap);
+        assert_eq!(state.plan(&profile).steps(), initial.steps());
+        state.complete_with_deferred(&profile, &[Group::Rails]);
+        assert_eq!(state.plan(&profile).steps(), [Step::Apply(Group::Rails)]);
+        let mut next = AppliedState::default();
+        next.resume_clocks(state.restart_clocks().unwrap());
+        assert!(!next.plan(&profile).includes(Group::Clocks));
+        next.complete(&profile);
+        profile.clocks_configuration.max_memory_clock = Some(900);
+        assert_eq!(
+            next.plan(&profile).voltage_steps(),
+            [
+                Step::ResetClocks,
                 Step::Apply(Group::Boost),
                 Step::Apply(Group::Rails),
                 Step::Apply(Group::Clocks)
             ]
         );
-        let changed = GpuConfig::default();
-        assert!(
-            next.restart_plan(&changed, &kept)
-                .steps()
-                .contains(&Step::ResetClocks)
-        );
-        // Recovery takes precedence even if the profile is still identical.
-        next.invalidate(Group::Clocks);
-        assert!(
-            next.restart_plan(&profile, &kept)
-                .steps()
-                .contains(&Step::ResetClocks)
-        );
-        next.complete(&profile);
-        assert!(next.plan(&changed).steps().contains(&Step::ResetClocks));
-        old.complete_with_deferred(&profile, &[Group::Rails]);
-        assert_eq!(old.restart_clocks().as_ref(), Some(&kept));
-        assert!(
-            AppliedState::default()
-                .restart_plan(&profile, &kept)
-                .includes(Group::Rails)
-        );
-        old.attempted(Group::Clocks);
+    }
+
+    #[test]
+    fn restart_keeps_cold_start_and_recovery_paths_for_unconfirmed_clocks() {
+        let mut profile = configured();
+        profile.clocks_configuration.max_memory_clock = Some(810);
+        profile.clocks_configuration.min_memory_clock = Some(405);
+        let mut old = AppliedState::default();
         assert!(old.restart_clocks().is_none());
+        old.complete(&profile);
+        old.invalidate(Group::Boost);
+        assert!(old.restart_clocks().is_none());
+        let mut state = AppliedState::default();
+        state.resume_clocks(profile.clocks_configuration.clone());
+        state.invalidate(Group::Clocks);
+        assert_eq!(
+            state.plan(&profile).steps(),
+            AppliedState::default().plan(&profile).steps()
+        );
+        state.invalidate_all();
+        assert!(state.plan(&profile).includes(Group::Clocks));
     }
 
     #[test]

@@ -30,7 +30,7 @@ use lact_schema::{
     NvidiaClocksTable, NvidiaDomainVfCurve, NvidiaDomainVfPoint, NvidiaThermalInfo, NvidiaVfPoint,
     NvidiaVoltageBoost, PowerState, PowerStates, PowerStats, ProcessInfo, ProcessList, ProcessType,
     ProcessUtilizationType, TemperatureEntry, TemperatureKey, VoltageStats, VramStats,
-    config::{FanControlSettings, FanCurve, GpuConfig, NvidiaCurvePoint},
+    config::{ClocksConfiguration, FanControlSettings, FanCurve, GpuConfig, NvidiaCurvePoint},
 };
 use nvapi::NvApi;
 use nvml_wrapper::{
@@ -79,6 +79,50 @@ const MAX_MSVDD_OFFSET_MV: i32 = 50;
 /// hardware lists span 80% to 200%.
 const XBAR_RATIO_RANGE: RangeInclusive<i32> = 50..=200;
 
+/// NVML cannot always report the last lock or offset. These values also
+/// tell a later reset which settings this controller is responsible for.
+#[derive(Default)]
+struct ClockCache {
+    offsets: RefCell<HashMap<Clock, HashMap<PerformanceState, i32>>>,
+    gpu_locked: Cell<Option<(u32, u32)>>,
+    vram_locked: Cell<Option<(u32, u32)>>,
+}
+
+impl ClockCache {
+    fn resume(&self, clocks: &ClocksConfiguration) -> anyhow::Result<()> {
+        fn bounds(min: Option<i32>, max: Option<i32>) -> anyhow::Result<Option<(u32, u32)>> {
+            match (min, max) {
+                (None, None) => Ok(None),
+                (Some(min), Some(max)) if min <= max => {
+                    Ok(Some((min.try_into()?, max.try_into()?)))
+                }
+                _ => bail!("Invalid locked clock range in restart state"),
+            }
+        }
+
+        let gpu = bounds(clocks.min_core_clock, clocks.max_core_clock)?;
+        let vram = bounds(clocks.min_memory_clock, clocks.max_memory_clock)?;
+        let mut offsets = HashMap::new();
+        for (clock, values) in [
+            (Clock::Graphics, &clocks.gpu_clock_offsets),
+            (Clock::Memory, &clocks.mem_clock_offsets),
+        ] {
+            for (&index, &value) in values {
+                let pstate = PerformanceState::try_from(index)
+                    .map_err(|_| anyhow!("Invalid pstate {index} in restart state"))?;
+                offsets
+                    .entry(clock)
+                    .or_insert_with(HashMap::new)
+                    .insert(pstate, value);
+            }
+        }
+        self.gpu_locked.set(gpu);
+        self.vram_locked.set(vram);
+        self.offsets.replace(offsets);
+        Ok(())
+    }
+}
+
 pub struct NvidiaGpuController {
     nvml: Rc<Nvml>,
     common: CommonControllerInfo,
@@ -95,10 +139,7 @@ pub struct NvidiaGpuController {
     nvapi_thermals_info: Option<NvApiThermChannelInfo>,
 
     last_util_timestamp: Cell<Option<u64>>,
-    // Store last applied offsets as a workaround when the driver doesn't tell us the current offset
-    last_applied_offsets: RefCell<HashMap<Clock, HashMap<PerformanceState, i32>>>,
-    last_applied_gpu_locked_clocks: RefCell<Option<(u32, u32)>>,
-    last_applied_vram_locked_clocks: RefCell<Option<(u32, u32)>>,
+    clock_cache: ClockCache,
     // Reset intent for uncertain SETs is separate from successfully applied values.
     attempted_clock_offsets: RefCell<HashMap<Clock, Vec<PerformanceState>>>,
     gpu_locked_clocks_attempted: Cell<bool>,
@@ -111,7 +152,6 @@ pub struct NvidiaGpuController {
     runtime_controls: Option<RuntimeControls>,
     restart_uuid: Option<String>,
     missing_recovery_helper: Cell<bool>,
-    restart_clocks: RefCell<Option<lact_schema::config::ClocksConfiguration>>,
     applied_state: RefCell<apply_plan::AppliedState>,
     deferred_rails: RefCell<Option<RailDeferral>>,
     frequency_recovery_needed: Cell<bool>,
@@ -208,9 +248,7 @@ impl NvidiaGpuController {
             initial_target_temp: Cell::new(target_temp),
             last_util_timestamp: Cell::new(None),
             fan_control_handle: RefCell::new(None),
-            last_applied_offsets: RefCell::new(HashMap::new()),
-            last_applied_gpu_locked_clocks: RefCell::new(None),
-            last_applied_vram_locked_clocks: RefCell::new(None),
+            clock_cache: ClockCache::default(),
             attempted_clock_offsets: RefCell::new(HashMap::new()),
             gpu_locked_clocks_attempted: Cell::new(false),
             vram_locked_clocks_attempted: Cell::new(false),
@@ -221,7 +259,6 @@ impl NvidiaGpuController {
             runtime_controls,
             restart_uuid: uuid,
             missing_recovery_helper: Cell::new(false),
-            restart_clocks: RefCell::new(None),
             applied_state: RefCell::new(apply_plan::AppliedState::default()),
             deferred_rails: RefCell::new(None),
             frequency_recovery_needed: Cell::new(false),
@@ -1385,8 +1422,9 @@ impl NvidiaGpuController {
                         max_clock_mhz: max as u32,
                     })
                     .context("Could not apply GPU locked clocks")?;
-                self.last_applied_gpu_locked_clocks
-                    .replace(Some((min as u32, max as u32)));
+                self.clock_cache
+                    .gpu_locked
+                    .set(Some((min as u32, max as u32)));
                 self.gpu_locked_clocks_attempted.set(false);
             }
             (None, None) => (),
@@ -1400,8 +1438,9 @@ impl NvidiaGpuController {
                 device
                     .set_mem_locked_clocks(min as u32, max as u32)
                     .context("Could not apply VRAM locked clocks")?;
-                self.last_applied_vram_locked_clocks
-                    .replace(Some((min as u32, max as u32)));
+                self.clock_cache
+                    .vram_locked
+                    .set(Some((min as u32, max as u32)));
                 self.vram_locked_clocks_attempted.set(false);
             }
             (None, None) => (),
@@ -1419,7 +1458,8 @@ impl NvidiaGpuController {
                 .with_context(|| {
                     format!("Could not set clock offset {offset} for GPU pstate {pstate:?}")
                 })?;
-            self.last_applied_offsets
+            self.clock_cache
+                .offsets
                 .borrow_mut()
                 .entry(Clock::Graphics)
                 .or_default()
@@ -1438,7 +1478,8 @@ impl NvidiaGpuController {
                 .with_context(|| {
                     format!("Could not set clock offset {offset} for VRAM pstate {pstate:?}")
                 })?;
-            self.last_applied_offsets
+            self.clock_cache
+                .offsets
                 .borrow_mut()
                 .entry(Clock::Memory)
                 .or_default()
@@ -1571,7 +1612,8 @@ impl NvidiaGpuController {
             Err(_) => Vec::new(),
         };
         for pstate in self
-            .last_applied_offsets
+            .clock_cache
+            .offsets
             .borrow()
             .values()
             .flat_map(|offsets| offsets.keys())
@@ -1588,7 +1630,8 @@ impl NvidiaGpuController {
         for pstate in pstates {
             for clock_type in [Clock::Graphics, Clock::Memory] {
                 let attempted = self
-                    .last_applied_offsets
+                    .clock_cache
+                    .offsets
                     .borrow()
                     .get(&clock_type)
                     .is_some_and(|offsets| offsets.contains_key(&pstate));
@@ -1627,14 +1670,14 @@ impl NvidiaGpuController {
                         })?;
                 }
                 self.clear_offset_attempt(clock_type, pstate);
-                if let Some(offsets) = self.last_applied_offsets.borrow_mut().get_mut(&clock_type) {
+                if let Some(offsets) = self.clock_cache.offsets.borrow_mut().get_mut(&clock_type) {
                     offsets.remove(&pstate);
                 }
             }
         }
 
         if discovery
-            || self.last_applied_gpu_locked_clocks.borrow().is_some()
+            || self.clock_cache.gpu_locked.get().is_some()
             || self.gpu_locked_clocks_attempted.get()
         {
             if discovery {
@@ -1646,12 +1689,12 @@ impl NvidiaGpuController {
             device
                 .reset_gpu_locked_clocks()
                 .context("Could not reset locked GPU clocks")?;
-            self.last_applied_gpu_locked_clocks.take();
+            self.clock_cache.gpu_locked.take();
             self.gpu_locked_clocks_attempted.set(false);
         }
 
         if discovery
-            || self.last_applied_vram_locked_clocks.borrow().is_some()
+            || self.clock_cache.vram_locked.get().is_some()
             || self.vram_locked_clocks_attempted.get()
         {
             if discovery {
@@ -1663,7 +1706,7 @@ impl NvidiaGpuController {
             device
                 .reset_mem_locked_clocks()
                 .context("Could not reset locked GPU clocks")?;
-            self.last_applied_vram_locked_clocks.take();
+            self.clock_cache.vram_locked.take();
             self.vram_locked_clocks_attempted.set(false);
         }
 
@@ -1755,7 +1798,6 @@ impl NvidiaGpuController {
     }
 
     fn reset_clock_settings(&self, reset_boost: bool) -> anyhow::Result<()> {
-        self.restart_clocks.take();
         self.reset_frequency_basics(false)?;
         if self.clock_domain_offsets_written.get() {
             self.reset_clock_domain_offsets()
@@ -1927,21 +1969,11 @@ impl GpuController for NvidiaGpuController {
         let Some(clocks) = state.clocks else {
             return false;
         };
-        // Retain reset responsibilities if the new profile removes an old
-        // setting, or if its first Apply fails before it reaches the clocks.
-        self.gpu_locked_clocks_attempted
-            .set(clocks.min_core_clock.is_some());
-        self.vram_locked_clocks_attempted
-            .set(clocks.min_memory_clock.is_some());
-        for (clock, offsets) in [
-            (Clock::Graphics, &clocks.gpu_clock_offsets),
-            (Clock::Memory, &clocks.mem_clock_offsets),
-        ] {
-            for pstate in offsets.keys() {
-                if let Ok(pstate) = PerformanceState::try_from(*pstate) {
-                    self.remember_offset_attempt(clock, pstate);
-                }
-            }
+        // The previous process confirmed these values. Restore both the GUI
+        // cache and reset ownership without issuing any driver calls.
+        if let Err(err) = self.clock_cache.resume(&clocks) {
+            warn!("Ignoring invalid NVIDIA restart clocks: {err:#}");
+            return false;
         }
         self.clock_domain_offsets_written.set(
             !clocks.clock_domain_offsets.is_empty()
@@ -1952,7 +1984,7 @@ impl GpuController for NvidiaGpuController {
         self.xbar_ratio_written.set(clocks.xbar_ratio.is_some());
         self.voltage_boost_written
             .set(clocks.voltage_boost.is_some());
-        self.restart_clocks.replace(Some(clocks));
+        self.applied_state.borrow_mut().resume_clocks(clocks);
         true
     }
 
@@ -2382,7 +2414,7 @@ impl GpuController for NvidiaGpuController {
                     // In these scenarios we must store them manually for reporting.
                     if offset.current == 0
                         && let Some(applied_offsets) =
-                            self.last_applied_offsets.borrow().get(clock_type)
+                            self.clock_cache.offsets.borrow().get(clock_type)
                         && let Some(applied_offset) = applied_offsets.get(pstate)
                     {
                         offset.current = *applied_offset;
@@ -2423,8 +2455,8 @@ impl GpuController for NvidiaGpuController {
             clock_domains: lact_schema::NvidiaClockDomains::from_offsets(&clock_domain_offsets),
             gpu_offsets,
             mem_offsets,
-            gpu_locked_clocks: *self.last_applied_gpu_locked_clocks.borrow(),
-            vram_locked_clocks: *self.last_applied_vram_locked_clocks.borrow(),
+            gpu_locked_clocks: self.clock_cache.gpu_locked.get(),
+            vram_locked_clocks: self.clock_cache.vram_locked.get(),
             gpu_clock_range,
             vram_clock_range,
             gpu_vf_curve,
@@ -2475,13 +2507,13 @@ impl GpuController for NvidiaGpuController {
                     .borrow_mut()
                     .invalidate(apply_plan::Group::Fans);
             }
-            let plan = {
-                let state = self.applied_state.borrow();
-                match self.restart_clocks.take() {
-                    Some(previous) => state.restart_plan(config, &previous),
-                    None => state.plan(config),
-                }
-            };
+            let plan = self.applied_state.borrow().plan(config);
+            if !plan.includes(apply_plan::Group::Clocks) {
+                debug!(
+                    "keeping NVIDIA clocks unchanged for {} (no reset or clock writes)",
+                    self.common.pci_slot_name
+                );
+            }
             let mut transaction = None;
             // Groups that failed with a warning are retried by the next Apply.
             let mut deferred = Vec::new();
@@ -2842,6 +2874,41 @@ mod tests {
         time::Duration,
     };
     use tokio::sync::Notify;
+
+    #[test]
+    fn restart_restores_locks_and_signed_offsets_for_reporting_and_later_resets() {
+        use super::{Clock, ClockCache, ClocksConfiguration, PerformanceState};
+
+        let cache = ClockCache::default();
+        let mut clocks = ClocksConfiguration {
+            min_core_clock: Some(180),
+            max_core_clock: Some(2466),
+            min_memory_clock: Some(405),
+            max_memory_clock: Some(810),
+            gpu_clock_offsets: [(0, 500)].into(),
+            mem_clock_offsets: [(0, -2000)].into(),
+            ..Default::default()
+        };
+        cache.resume(&clocks).unwrap();
+        assert_eq!(cache.gpu_locked.get(), Some((180, 2466)));
+        assert_eq!(cache.vram_locked.get(), Some((405, 810)));
+        assert_eq!(
+            cache.offsets.borrow()[&Clock::Graphics][&PerformanceState::Zero],
+            500
+        );
+        assert_eq!(
+            cache.offsets.borrow()[&Clock::Memory][&PerformanceState::Zero],
+            -2000
+        );
+        clocks.max_memory_clock = None;
+        assert!(ClockCache::default().resume(&clocks).is_err());
+        clocks.max_memory_clock = Some(810);
+        clocks.mem_clock_offsets.insert(u32::MAX, 999);
+        let invalid = ClockCache::default();
+        assert!(invalid.resume(&clocks).is_err());
+        assert!(invalid.gpu_locked.get().is_none());
+        assert!(invalid.offsets.borrow().is_empty());
+    }
 
     const OFFSET_RANGE: (i32, i32) = (-1000, 1000);
 

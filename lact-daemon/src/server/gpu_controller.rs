@@ -119,7 +119,8 @@ pub trait GpuController {
         false
     }
 
-    /// Ownership hints only. Participating controllers still reapply the saved profile.
+    /// Controllers may reuse confirmed clocks on a matching preserved restart.
+    /// The saved profile still determines which settings should be active.
     fn restart_state(&self) -> Option<super::restart::PreservedGpu> {
         None
     }
