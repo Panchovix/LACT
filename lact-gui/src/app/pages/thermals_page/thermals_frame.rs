@@ -26,7 +26,7 @@ use lact_schema::{
     config::{FanControlSettings, FanCurve, GpuConfig, default_fan_static_speed},
 };
 use relm4::{ComponentParts, ComponentSender, WidgetTemplate, css, factory::FactoryHashMap};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 const FAN_MODES: [Option<FanControlMode>; 3] = [
     None,
@@ -93,7 +93,7 @@ impl Default for SizeGroups {
 pub struct ThermalsFrame {
     rows: FactoryHashMap<ThermalSetting, SettingRow<ThermalSetting>>,
     size_groups: SizeGroups,
-    changed_settings: HashSet<ThermalSetting>,
+    initial_values: HashMap<ThermalSetting, SettingRowValue>,
     temp_keys: Vec<TemperatureKey>,
     custom_control_supported: bool,
     has_fan_speed: bool,
@@ -182,7 +182,7 @@ impl relm4::Component for ThermalsFrame {
                     ThermalsFrameMsg::SettingChanged(setting)
                 }),
             size_groups: SizeGroups::default(),
-            changed_settings: HashSet::new(),
+            initial_values: HashMap::new(),
             temp_keys: Vec::new(),
             custom_control_supported: false,
             has_fan_speed: false,
@@ -218,7 +218,6 @@ impl relm4::Component for ThermalsFrame {
                 if initial {
                     self.rows.clear();
                     self.size_groups = SizeGroups::default();
-                    self.changed_settings.clear();
                     self.has_nvidia_target_temp_default =
                         self.insert_fan_info_row(
                             ThermalSetting::NvidiaTargetTemperature,
@@ -436,6 +435,11 @@ impl relm4::Component for ThermalsFrame {
                         None,
                     );
 
+                    self.initial_values = self
+                        .rows
+                        .keys()
+                        .filter_map(|key| Some((*key, self.rows.get(key)?.get_value())))
+                        .collect();
                     self.update_row_visibility();
                     sender
                         .output(ThermalsPageMsg::FanModeChanged(self.selected_mode()))
@@ -448,7 +452,6 @@ impl relm4::Component for ThermalsFrame {
                 }
             }
             ThermalsFrameMsg::SettingChanged(setting) => {
-                self.changed_settings.insert(setting);
                 APP_BROKER.send(AppMsg::SettingsChanged);
                 if setting == ThermalSetting::Mode {
                     self.update_row_visibility();
@@ -471,67 +474,98 @@ impl relm4::Component for ThermalsFrame {
 impl ThermalsFrame {
     pub fn serialize(
         &self,
-        curve: FanCurveMap,
+        (curve, curve_edited): (FanCurveMap, bool),
         stored_config: &GpuConfig,
     ) -> ThermalsFrameSerialized {
         let mode = self.selected_mode();
-        let fan_control_settings = mode.map(|mode| match mode {
-            FanControlMode::Static => FanControlSettings {
-                mode: FanControlMode::Static,
-                static_speed: self
-                    .rows
-                    .get(&ThermalSetting::StaticSpeed)
-                    .and_then(|row| row.get_value().as_numeric())
-                    .map(|value| value as f32 / 100.0),
-                ..Default::default()
-            },
-            FanControlMode::Curve => {
-                let serialized_u64 = |setting| {
-                    self.rows
-                        .get(&setting)
-                        .and_then(SettingRow::serialize)
-                        .and_then(SettingRowValue::as_numeric)
-                        .map(|value| value as u64)
-                };
-                FanControlSettings {
-                    mode: FanControlMode::Curve,
-                    curve: Some(FanCurve(curve)),
-                    temperature_key: self
-                        .rows
-                        .get(&ThermalSetting::TemperatureSensor)
-                        .and_then(|row| row.get_value().as_selected())
-                        .and_then(|index| self.temp_keys.get(index as usize).cloned()),
-                    interval_ms: (!self.hw_based_curve)
-                        .then(|| {
-                            stored_config
-                                .fan_control_settings
-                                .as_ref()
-                                .and_then(|settings| settings.interval_ms)
-                        })
-                        .flatten(),
-                    spindown_delay_ms: serialized_u64(ThermalSetting::SpindownDelay),
-                    change_threshold: serialized_u64(ThermalSetting::ChangeThreshold),
-                    auto_threshold: serialized_u64(ThermalSetting::AutoThreshold),
-                    static_speed: None,
+        // The editor normalizes points and the sensor list can change between
+        // reads. Neither should rewrite a profile when editing unrelated rows.
+        let edited = |key| {
+            self.rows
+                .get(&key)
+                .is_some_and(|row| self.initial_values.get(&key) != Some(&row.get_value()))
+        };
+        let mode_edited = edited(ThermalSetting::Mode);
+        let mut fan_control_settings = stored_config.fan_control_settings.clone();
+        if let Some(mode) = mode
+            && (mode_edited
+                || curve_edited
+                || [
+                    ThermalSetting::StaticSpeed,
+                    ThermalSetting::TemperatureSensor,
+                    ThermalSetting::SpindownDelay,
+                    ThermalSetting::ChangeThreshold,
+                    ThermalSetting::AutoThreshold,
+                ]
+                .into_iter()
+                .any(edited))
+        {
+            let switching =
+                mode_edited || fan_control_settings.as_ref().is_none_or(|s| s.mode != mode);
+            let settings = fan_control_settings.get_or_insert_with(FanControlSettings::default);
+            settings.mode = mode;
+            match mode {
+                FanControlMode::Static => {
+                    if switching || edited(ThermalSetting::StaticSpeed) {
+                        settings.static_speed = self
+                            .rows
+                            .get(&ThermalSetting::StaticSpeed)
+                            .and_then(|row| row.get_value().as_numeric())
+                            .map(|value| value as f32 / 100.0);
+                    }
+                }
+                FanControlMode::Curve => {
+                    if switching || curve_edited {
+                        settings.curve = Some(FanCurve(curve));
+                    }
+                    if (switching || edited(ThermalSetting::TemperatureSensor))
+                        && let Some(key) = self
+                            .rows
+                            .get(&ThermalSetting::TemperatureSensor)
+                            .and_then(|row| row.get_value().as_selected())
+                            .and_then(|index| self.temp_keys.get(index as usize))
+                    {
+                        settings.temperature_key = Some(key.clone());
+                    }
+                    for (key, value) in [
+                        (
+                            ThermalSetting::SpindownDelay,
+                            &mut settings.spindown_delay_ms,
+                        ),
+                        (
+                            ThermalSetting::ChangeThreshold,
+                            &mut settings.change_threshold,
+                        ),
+                        (ThermalSetting::AutoThreshold, &mut settings.auto_threshold),
+                    ] {
+                        if (switching || edited(key))
+                            && let Some(row) = self.rows.get(&key)
+                        {
+                            *value = row
+                                .serialize()
+                                .and_then(SettingRowValue::as_numeric)
+                                .map(|value| value as u64);
+                        }
+                    }
                 }
             }
-        });
+        }
 
         let pmfw_u32 = |setting, stored: Option<u32>| {
-            let row = self.rows.get(&setting)?;
-            if self.changed_settings.contains(&setting) {
+            if edited(setting) {
+                let row = self.rows.get(&setting)?;
                 row.get_value().as_numeric().map(|value| value as u32)
             } else {
                 stored
             }
         };
-        let zero_rpm = self.rows.get(&ThermalSetting::ZeroRpm).and_then(|row| {
-            if self.changed_settings.contains(&ThermalSetting::ZeroRpm) {
-                row.get_value().as_boolean()
-            } else {
-                stored_config.pmfw_options.zero_rpm
-            }
-        });
+        let zero_rpm = if edited(ThermalSetting::ZeroRpm) {
+            self.rows
+                .get(&ThermalSetting::ZeroRpm)
+                .and_then(|row| row.get_value().as_boolean())
+        } else {
+            stored_config.pmfw_options.zero_rpm
+        };
         let zero_rpm_threshold = pmfw_u32(
             ThermalSetting::ZeroRpmTemperature,
             stored_config.pmfw_options.zero_rpm_threshold,
@@ -566,28 +600,30 @@ impl ThermalsFrame {
             Some(FanControlMode::Static) => PmfwOptions::default(),
         };
 
+        let target = ThermalSetting::NvidiaTargetTemperature;
         let nvidia_thermal_options = NvidiaThermalOptions {
-            target_temperature: self
-                .rows
-                .get(&ThermalSetting::NvidiaTargetTemperature)
-                .and_then(|row| {
-                    if self.has_nvidia_target_temp_default {
-                        row.serialize()
-                            .and_then(SettingRowValue::as_numeric)
-                            .map(|value| value as u32)
-                    } else if self
-                        .changed_settings
-                        .contains(&ThermalSetting::NvidiaTargetTemperature)
-                    {
-                        row.get_value().as_numeric().map(|value| value as u32)
-                    } else {
-                        stored_config.nvidia_thermal_options.target_temperature
-                    }
-                }),
+            target_temperature: if edited(target) {
+                self.rows
+                    .get(&target)
+                    .and_then(|row| {
+                        if self.has_nvidia_target_temp_default {
+                            row.serialize().and_then(SettingRowValue::as_numeric)
+                        } else {
+                            row.get_value().as_numeric()
+                        }
+                    })
+                    .map(|value| value as u32)
+            } else {
+                stored_config.nvidia_thermal_options.target_temperature
+            },
         };
 
         ThermalsFrameSerialized {
-            fan_control_enabled: mode.is_some(),
+            fan_control_enabled: if mode_edited {
+                mode.is_some()
+            } else {
+                stored_config.fan_control_enabled
+            },
             fan_control_settings,
             pmfw_options,
             nvidia_thermal_options,
@@ -705,5 +741,115 @@ impl ThermalsFrame {
                 SettingRowMsg::SetVisible(self.is_row_visible(*setting, mode)),
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "gtk-tests"))]
+mod tests {
+    use super::*;
+    use crate::app::{components::setting_row::SettingControl, utils::ext::RelmDefaultLauchable};
+    use amdgpu_sysfs::hw_mon::Temperature;
+    use lact_schema::{FanStats, TemperatureEntry};
+    use relm4::ComponentController;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn fan_edits_preserve_unrelated_profile_fields() {
+        adw::init().unwrap();
+        let context = gtk::glib::MainContext::default();
+        let _guard = context.acquire().unwrap();
+        let (output, _receiver) = relm4::channel::<ThermalsPageMsg>();
+        let frame = ThermalsFrame::launch_default().forward(&output, |msg| msg);
+        let saved = FanControlSettings {
+            mode: FanControlMode::Curve,
+            temperature_key: Some(TemperatureKey::Junction),
+            static_speed: Some(0.5),
+            interval_ms: Some(500),
+            curve: Some(FanCurve([(40, 0.333), (65, 0.70)].into())),
+            spindown_delay_ms: Some(5000),
+            change_threshold: Some(2),
+            ..Default::default()
+        };
+        let stored = GpuConfig {
+            fan_control_enabled: true,
+            fan_control_settings: Some(saved.clone()),
+            nvidia_thermal_options: NvidiaThermalOptions {
+                target_temperature: Some(71),
+            },
+            ..Default::default()
+        };
+        let load = |keys: &[TemperatureKey], online| {
+            let stats = DeviceStats {
+                fan: FanStats {
+                    control_mode: Some(FanControlMode::Curve),
+                    control_enabled: true,
+                    pwm_current: if online { Some(0.5) } else { None },
+                    temperature_key: Some(TemperatureKey::Junction),
+                    ..Default::default()
+                },
+                temps: keys
+                    .iter()
+                    .cloned()
+                    .map(|k| {
+                        (
+                            k,
+                            TemperatureEntry {
+                                value: Temperature {
+                                    current: Some(55.0),
+                                    crit: None,
+                                    crit_hyst: None,
+                                },
+                                primary: true,
+                                display_only: false,
+                            },
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            frame.emit(ThermalsFrameMsg::Stats {
+                stats: Arc::new(stats),
+                initial: true,
+            });
+            while context.pending() {
+                context.iteration(false);
+            }
+        };
+        let apply = |edited| {
+            frame
+                .model()
+                .serialize(([(40, 0.33), (65, 0.7)].into(), edited), &stored)
+        };
+        for online in [false, true] {
+            load(&[TemperatureKey::Edge], online);
+            let result = apply(false);
+            assert!(result.fan_control_enabled);
+            assert_eq!(result.fan_control_settings.as_ref(), Some(&saved));
+            assert_eq!(result.nvidia_thermal_options, stored.nvidia_thermal_options);
+        }
+        load(
+            &[
+                TemperatureKey::Edge,
+                TemperatureKey::Junction,
+                TemperatureKey::Mem,
+            ],
+            true,
+        );
+        let select = |key, value| {
+            let model = frame.model();
+            let SettingControl::Select(control) = &model.rows.get(&key).unwrap().control else {
+                panic!("expected dropdown");
+            };
+            control.widgets().dropdown.set_selected(value);
+        };
+        select(ThermalSetting::TemperatureSensor, 2);
+        let mut expected = saved.clone();
+        expected.temperature_key = Some(TemperatureKey::Mem);
+        assert_eq!(apply(false).fan_control_settings.as_ref(), Some(&expected));
+        expected.curve = Some(FanCurve([(40, 0.33), (65, 0.7)].into()));
+        assert_eq!(apply(true).fan_control_settings.as_ref(), Some(&expected));
+        select(ThermalSetting::Mode, 0);
+        assert!(!apply(false).fan_control_enabled);
+        assert_eq!(apply(false).fan_control_settings.as_ref(), Some(&saved));
     }
 }

@@ -135,8 +135,9 @@ impl relm4::Component for ThermalsPage {
 
 impl ThermalsPage {
     pub fn serialize(&self, stored_config: &GpuConfig) -> ThermalsFrameSerialized {
-        self.thermals_frame
-            .model()
-            .serialize(self.fan_curve_editor.model().get_curve(), stored_config)
+        self.thermals_frame.model().serialize(
+            self.fan_curve_editor.model().curve_for_apply(),
+            stored_config,
+        )
     }
 }

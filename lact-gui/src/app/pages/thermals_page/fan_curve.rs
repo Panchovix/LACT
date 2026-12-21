@@ -36,6 +36,7 @@ pub struct FanCurveEditor {
     /// PMFW fan control on AMD RDNA3+ with fixed length
     hw_based_fan_curve: bool,
     chart: Rc<ChartState>,
+    initial_curve: FanCurveMap,
     global_settings_changed: BoolBinding,
 }
 
@@ -201,6 +202,7 @@ impl relm4::Component for FanCurveEditor {
     ) -> ComponentParts<Self> {
         let model = Self {
             hw_based_fan_curve: false,
+            initial_curve: FanCurveMap::default(),
             chart: Rc::new(ChartState {
                 data: RefCell::default(),
                 speed_range: RefCell::new(DEFAULT_SPEED_RANGE),
@@ -239,6 +241,10 @@ impl relm4::Component for FanCurveEditor {
                 *self.chart.speed_range.borrow_mut() = msg.speed_range;
                 *self.chart.temperature_range.borrow_mut() = msg.temperature_range;
                 self.hw_based_fan_curve = msg.hw_based;
+                self.initial_curve = self.get_curve();
+                self.chart.drag_point.set(None);
+                self.chart.hover_point.set(None);
+                self.chart.is_dragging.set(false);
 
                 widgets.drawing_area.queue_draw();
             }
@@ -284,7 +290,8 @@ impl relm4::Component for FanCurveEditor {
             FanCurveEditorMsg::DeletePoint => {
                 if !self.hw_based_fan_curve
                     && !self.chart.is_dragging.get()
-                    && let Some(index) = self.chart.hover_point.get()
+                    && self.chart.data.borrow().len() > 1
+                    && let Some(index) = self.chart.hover_point.take()
                 {
                     self.edit_curve(
                         |curve| {
@@ -314,7 +321,13 @@ impl relm4::Component for FanCurveEditor {
 }
 
 impl FanCurveEditor {
-    pub fn get_curve(&self) -> FanCurveMap {
+    pub fn curve_for_apply(&self) -> (FanCurveMap, bool) {
+        let curve = self.get_curve();
+        let edited = curve != self.initial_curve;
+        (curve, edited)
+    }
+
+    fn get_curve(&self) -> FanCurveMap {
         self.chart.data.borrow().iter().copied().collect()
     }
 
@@ -366,7 +379,11 @@ impl ChartState {
             if let Some(idx) = drag_point_idx {
                 normalize_to_range(&mut moved_value.0, &self.temperature_range.borrow());
                 normalize_to_range(&mut moved_value.1, &self.speed_range.borrow());
-                self.data.borrow_mut()[idx] = (moved_value.0 as i32, moved_value.1);
+                let mut data = self.data.borrow_mut();
+                let Some(point) = data.get_mut(idx) else {
+                    return;
+                };
+                *point = (moved_value.0 as i32, moved_value.1);
 
                 APP_BROKER.send(AppMsg::SettingsChanged);
             }

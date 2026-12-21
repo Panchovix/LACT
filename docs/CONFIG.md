@@ -76,10 +76,11 @@ gpus:
       mode: curve
       # Static fan speed from 0 to 1. Used when `mode` is `static`
       static_speed: 1.0
-      # The temperature sensor name to be used with a custom fan curve.
-      # This can be used to base the fan curve off  the`junction` (hotspot) 
-      # temperature instead of the default overall ("edge") tempreature.
-      # Applicable on most Vega and newer AMD GPUs.
+      # Software fan curves default to the GPU sensor (edge). Depending on
+      # the GPU, junction (hotspot) and mem (VRAM) may also be available.
+      # NVIDIA uses NVML for edge and NvAPI for the additional sensors.
+      # After three consecutive read failures on NVIDIA, LACT attempts to
+      # return all fans to the driver.
       temperature_key: edge
       # Interval in milliseconds for how often the GPU temperature should be checked
       # when adjusting the fan curve.
