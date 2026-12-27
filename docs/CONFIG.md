@@ -340,6 +340,43 @@ previous process's successful writes. It cannot detect every external driver
 change during the restart. This option does not guarantee workload stability
 or preserve settings across a reboot.
 
+## NVIDIA CLI
+
+Use `lact cli list` to find the GPU ID. A preview reads the stored GPU settings
+from the daemon and leaves them unchanged. The following examples use a
+placeholder device and illustrate the syntax only.
+
+```sh
+lact cli -g "$GPU_ID" set --dry-run --json --xbar-ratio 80 --sys-clock-offset 0
+lact cli -g "$GPU_ID" set --dry-run --nvvdd-max-mv original --msvdd-ocp-a original
+```
+
+| Option for `set` | Meaning |
+| --- | --- |
+| `--nvvdd-min-mv`, `--msvdd-min-mv` | VMIN request in mV |
+| `--nvvdd-max-mv`, `--msvdd-max-mv` | REL request in mV |
+| `--nvvdd-ov-mv`, `--msvdd-ov-mv` | Overvoltage policy in mV |
+| `--nvvdd-ocp-a`, `--msvdd-ocp-a` | Overcurrent limit in A |
+| `--restore-rails` | Release all managed policies on both rails |
+| `--xbar-ratio` | GPC to XBAR ratio, 50 to 200 percent or `original` |
+| `--xbar-clock-offset`, `--sys-clock-offset` | Domain frequency offset in MHz |
+| `--xbar-voltage-offset`, `--sys-voltage-offset` | Domain MSVDD offset in mV, −50 to +50 |
+| `--domain-offset ID=MHz`, `--domain-voltage-offset ID=mV` | Repeatable offsets for domains listed by `pstates`. Named XBAR and SYS options take precedence |
+| `--nvidia-power-cap-mode nvml` or `ioctl` | Select the native or experimental power interface |
+
+Rail values accept up to three decimal places. The GUI and CLI share the same
+integer conversion, validation and daemon protocol. Use `original` for an
+individual rail field to release it. `--reset` clears clocks, offsets, curves,
+boost and the power cap, leaving the power interface and helper policies in place.
+The full JSON configuration stores voltages in µV and currents in mA.
+
+`lact cli -g "$GPU_ID" rails --json` returns the saved requests separately
+from the runtime response. Inspect `runtime.rails_pending`, `deferred_fields`
+and `recovery_required` before relying on a change. A saved request may be
+deferred. The reported voltage, evaluated limits, effective maximum and
+read-only ALT/VOP and ADC readings depend on driver and helper support.
+The helper can be absent, in which case `runtime` is null.
+
 ## Optional NVIDIA rail controls
 
 The optional external `nvidia-runtime` provider adds separate NVVDD and MSVDD

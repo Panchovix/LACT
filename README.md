@@ -306,6 +306,34 @@ There is also a cli available.
   Link Speed: 8 GT/s PCIe gen 3 x8
   ```
 
+- `lact cli -g <ID> set` prints the stored settings. Use a full GPU ID from
+  `lact cli list` or its current list index. Per-GPU writes require an explicit
+  target when multiple devices are present. Prefer the full ID in scripts.
+- `lact cli -g <ID> set --dry-run --xbar-ratio 80` previews a change to the
+  selected profile without submitting it. This checks the input and saved
+  configuration. The daemon checks driver support when applying the request.
+  See [NVIDIA settings and units](docs/CONFIG.md#nvidia-cli).
+- `set` preserves omitted settings. Use `set --json` to export a single GPU's
+  configuration. The `--config FILE` option replaces the entire GPU configuration
+  before individual options are applied. On a real edit, `--confirm` applies
+  the request immediately and waits for Enter to keep it. Other input requests
+  a revert. Without this switch the CLI confirms automatically.
+- `lact cli -g <ID> pstates` lists P-states and available clock ranges.
+  `lact cli -g <ID> rails` reads NVIDIA rail policies and telemetry.
+- `curve` prints the NVIDIA core V/F curve. Use `--full` for every point.
+  `--offset` edits the reported points in the selected range, `--flat`
+  requests an absolute target, and `--clear` removes the curve. The range
+  includes `--start` and excludes `--stop`. Omitted bounds select all
+  available points on that side. Other domains' V/F curves are read-only.
+- `lock <MHz|off>` sets or clears a core lock in the active profile through
+  the daemon. Check clock and curve compatibility before applying changes.
+- `lact cli -g <ID> bench [OPTIONS] -- <COMMAND...>` launches the specified
+  child process and logs GPU stats. After repeated probe failures the CLI
+  terminates that child. The GPU ID selects what to monitor. Configure the
+  workload's device selection separately.
+- Add `--json` for machine-readable output. `bench` and `stats --watch` emit
+  JSON lines. In JSON mode the benchmark child's output goes to stderr.
+
 - Profiles
   `lact cli profile [COMMAND]`
 
@@ -342,38 +370,47 @@ There is also a cli available.
     Performance
     ```
 
-    - Auto switch profiles
-      `lact cli profile auto-switch [COMMAND]`
+  - Create, delete and set a profile rule
 
-        - Get auto-switch state:
+    `lact cli profile create <NAME> [--from <empty|default|PROFILE>]`
 
-          `lact cli profile auto-switch get` or `lact cli profile auto-switch`
+    `lact cli profile delete <NAME>`
 
-          Example output:
+    `lact cli profile rule <NAME> --process <PROCESS> [--args <ARGS>] | --gamemode | --clear`
 
-          ```
-          enabled
-          ```
+  - Auto switch profiles
 
-        - Enable auto switch:
+    `lact cli profile auto-switch [COMMAND]`
 
-          `lact cli profile auto-switch enable`
+    - Get auto-switch state:
 
-          Example output:
+      `lact cli profile auto-switch get` or `lact cli profile auto-switch`
 
-          ```
-          enabled
-          ```
+      Example output:
 
-        - Disable auto switch:
+      ```
+      enabled
+      ```
 
-          `lact cli profile auto-switch disable`
+    - Enable auto switch:
 
-          Example output:
+      `lact cli profile auto-switch enable`
 
-          ```
-          disabled
-          ```
+      Example output:
+
+      ```
+      enabled
+      ```
+
+    - Disable auto switch:
+
+      `lact cli profile auto-switch disable`
+
+      Example output:
+
+      ```
+      disabled
+      ```
 
   - Detach GPU (makes LACT temporarily ignore it):
 

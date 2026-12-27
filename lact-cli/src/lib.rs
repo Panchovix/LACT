@@ -1,11 +1,13 @@
 #![warn(clippy::pedantic)]
 #![allow(clippy::missing_panics_doc)]
 
+mod bench;
 mod subcommands;
 
 use crate::subcommands::{
-    current_auto_switch, current_profile, detach, info, list_gpus, list_profiles, power_limit,
-    reattach, set_auto_switch, set_profile, snapshot, stats,
+    create_profile, current_auto_switch, current_profile, curve, delete_profile, detach, info,
+    list_gpus, list_profiles, lock, power_limit, pstates, reattach, set, set_auto_switch,
+    set_profile, set_profile_rule, snapshot, stats,
 };
 use anyhow::{Context, Result, bail};
 use lact_client::DaemonClient;
@@ -24,49 +26,62 @@ pub fn run(args: CliArgs) -> Result<()> {
         .build()
         .unwrap();
     rt.block_on(async move {
-        let client = DaemonClient::connect().await?;
+        let client = DaemonClient::connect_with_reconnect(false).await?;
 
-        let ctx = CliContext {
-            client,
-            args: &args,
-        };
-
-        match &args.subcommand {
-            CliCommand::List => list_gpus(ctx).await,
-            CliCommand::Info => info(ctx).await,
-            CliCommand::Stats => stats(ctx).await,
-            CliCommand::Snapshot => snapshot(ctx).await,
-            CliCommand::PowerLimit { cmd } => power_limit(ctx, cmd.as_ref()).await,
-            CliCommand::Profile(profile_args) => match &profile_args.subcommand {
-                None => current_profile(profile_args, ctx).await,
-                Some(profile_subcommand) => match profile_subcommand {
-                    ProfileCommand::List => list_profiles(profile_args, ctx).await,
-                    ProfileCommand::Get => current_profile(profile_args, ctx).await,
-                    ProfileCommand::Set(set_profile_args) => {
-                        set_profile(set_profile_args, ctx).await
-                    }
-                    ProfileCommand::AutoSwitch(auto_switch_args) => {
-                        match &auto_switch_args.subcommand {
-                            None => current_auto_switch(auto_switch_args, ctx).await,
-                            Some(auto_switch_command) => match auto_switch_command {
-                                ProfileAutoSwitchCommand::Get => {
-                                    current_auto_switch(auto_switch_args, ctx).await
-                                }
-                                ProfileAutoSwitchCommand::Enable => {
-                                    set_auto_switch(auto_switch_args, ctx, true).await
-                                }
-                                ProfileAutoSwitchCommand::Disable => {
-                                    set_auto_switch(auto_switch_args, ctx, false).await
-                                }
-                            },
-                        }
-                    }
-                },
-            },
-            CliCommand::Detach => detach(ctx).await,
-            CliCommand::Reattach => reattach(ctx).await,
-        }
+        dispatch(&args, client).await
     })
+}
+
+async fn dispatch(args: &CliArgs, client: DaemonClient) -> Result<()> {
+    let ctx = CliContext { args, client };
+    match &args.subcommand {
+        CliCommand::List => list_gpus(ctx).await,
+        CliCommand::Info => info(ctx).await,
+        CliCommand::Stats(stats_args) => stats(stats_args, ctx).await,
+        CliCommand::Bench(bench_args) => bench::bench(bench_args, ctx).await,
+        CliCommand::Curve(curve_args) => curve(curve_args, ctx).await,
+        CliCommand::Pstates => pstates(ctx).await,
+        CliCommand::Rails => subcommands::rails(ctx).await,
+        CliCommand::Lock(lock_args) => lock(lock_args, ctx).await,
+        CliCommand::Snapshot => snapshot(ctx).await,
+        CliCommand::Set(set_args) => set(set_args, ctx).await,
+        CliCommand::PowerLimit { cmd } => power_limit(ctx, cmd.as_ref()).await,
+        CliCommand::Profile(profile_args) => match &profile_args.subcommand {
+            None => current_profile(profile_args, ctx).await,
+            Some(profile_subcommand) => match profile_subcommand {
+                ProfileCommand::List => list_profiles(profile_args, ctx).await,
+                ProfileCommand::Get => current_profile(profile_args, ctx).await,
+                ProfileCommand::Set(set_profile_args) => set_profile(set_profile_args, ctx).await,
+                ProfileCommand::Create(create_profile_args) => {
+                    create_profile(create_profile_args, ctx).await
+                }
+                ProfileCommand::Delete(delete_profile_args) => {
+                    delete_profile(delete_profile_args, ctx).await
+                }
+                ProfileCommand::Rule(profile_rule_args) => {
+                    set_profile_rule(profile_rule_args, ctx).await
+                }
+                ProfileCommand::AutoSwitch(auto_switch_args) => {
+                    match &auto_switch_args.subcommand {
+                        None => current_auto_switch(auto_switch_args, ctx).await,
+                        Some(auto_switch_command) => match auto_switch_command {
+                            ProfileAutoSwitchCommand::Get => {
+                                current_auto_switch(auto_switch_args, ctx).await
+                            }
+                            ProfileAutoSwitchCommand::Enable => {
+                                set_auto_switch(auto_switch_args, ctx, true).await
+                            }
+                            ProfileAutoSwitchCommand::Disable => {
+                                set_auto_switch(auto_switch_args, ctx, false).await
+                            }
+                        },
+                    }
+                }
+            },
+        },
+        CliCommand::Detach => detach(ctx).await,
+        CliCommand::Reattach => reattach(ctx).await,
+    }
 }
 
 struct CliContext<'a> {
@@ -85,6 +100,9 @@ impl CliContext<'_> {
             bail!("No GPUs detected");
         }
 
+        if entries.len() > 1 && self.args.gpu_id.is_none() && self.args.subcommand.writes_gpu() {
+            bail!("Multiple GPUs detected. Choose one with --gpu-id before changing settings");
+        }
         if let Some(ref id) = self.args.gpu_id {
             let id = if let Ok(index) = id.parse::<usize>() {
                 entries
@@ -125,7 +143,11 @@ impl CliContext<'_> {
             .await?
             .unwrap_or_default();
 
+        let previous = config.clone();
         f(&mut config);
+        if config == previous {
+            return Ok(());
+        }
 
         self.client
             .set_gpu_config(gpu_id, config)
@@ -151,3 +173,6 @@ impl CliContext<'_> {
             .map(|name| clean_gpu_name(&name).to_owned()))
     }
 }
+
+#[cfg(test)]
+mod tests;
