@@ -6,7 +6,7 @@ use adw::prelude::*;
 use i18n_embed_fl::fl;
 use lact_schema::{
     NvidiaAltVopPolicy, NvidiaRail, NvidiaRailControls, NvidiaRailSettings, NvidiaRuntimeInfo,
-    NvidiaRuntimeRail,
+    NvidiaRuntimeRail, format_rail_units as format_units,
 };
 use relm4::{ComponentParts, ComponentSender};
 use std::{cell::Cell, rc::Rc};
@@ -691,46 +691,9 @@ fn field_mut(config: &mut NvidiaRailControls, index: usize) -> &mut Option<u32> 
     }
 }
 
-fn format_units(value: u32) -> String {
-    let whole = value / 1000;
-    let fraction = value % 1000;
-    if fraction == 0 {
-        whole.to_string()
-    } else {
-        format!("{whole}.{fraction:03}")
-            .trim_end_matches('0')
-            .to_owned()
-    }
-}
-
-/// Parse mV or A into exact integer uV or mA without floating point rounding.
 fn parse_units(text: &str) -> anyhow::Result<Option<u32>> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let invalid = || anyhow::anyhow!(fl!(I18N, "nvidia-rails-invalid-value"));
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    if whole.is_empty()
-        || !whole.bytes().all(|c| c.is_ascii_digit())
-        || fraction.len() > 3
-        || !fraction.bytes().all(|c| c.is_ascii_digit())
-        || (text.contains('.') && fraction.is_empty())
-    {
-        return Err(invalid());
-    }
-    let whole: u32 = whole.parse().map_err(|_| invalid())?;
-    let fraction: u32 = if fraction.is_empty() {
-        0
-    } else {
-        fraction.parse::<u32>().map_err(|_| invalid())? * 10u32.pow(3 - fraction.len() as u32)
-    };
-    let value = whole
-        .checked_mul(1000)
-        .and_then(|value| value.checked_add(fraction))
-        .filter(|value| *value > 0)
-        .ok_or_else(invalid)?;
-    Ok(Some(value))
+    lact_schema::parse_rail_units(text)
+        .map_err(|_| anyhow::anyhow!(fl!(I18N, "nvidia-rails-invalid-value")))
 }
 
 #[cfg(test)]

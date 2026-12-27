@@ -10,6 +10,88 @@ pub struct NvidiaRailControls {
     pub msvdd: NvidiaRailSettings,
 }
 
+/// Format integer microvolts or milliamps as mV or A.
+pub fn format_rail_units(value: u32) -> String {
+    let whole = value / 1000;
+    let fraction = value % 1000;
+    if fraction == 0 {
+        whole.to_string()
+    } else {
+        format!("{whole}.{fraction:03}")
+            .trim_end_matches('0')
+            .to_owned()
+    }
+}
+
+/// Parse mV or A into exact integer uV or mA without floating point rounding.
+///
+/// # Errors
+/// Rejects zero, overflow and more than three decimal places.
+pub fn parse_rail_units(text: &str) -> anyhow::Result<Option<u32>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || anyhow::anyhow!("Expected a positive value with at most three decimal places");
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|c| c.is_ascii_digit())
+        || fraction.len() > 3
+        || !fraction.bytes().all(|c| c.is_ascii_digit())
+        || (text.contains('.') && fraction.is_empty())
+    {
+        return Err(invalid());
+    }
+    let whole: u32 = whole.parse().map_err(|_| invalid())?;
+    let fraction: u32 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u32>().map_err(|_| invalid())?
+            * 10u32.pow(3 - u32::try_from(fraction.len())?)
+    };
+    let value = whole
+        .checked_mul(1000)
+        .and_then(|value| value.checked_add(fraction))
+        .filter(|value| *value > 0)
+        .ok_or_else(invalid)?;
+    Ok(Some(value))
+}
+
+impl NvidiaRailControls {
+    /// # Errors
+    /// Rejects zero or a minimum above either requested upper limit.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for rail in [&self.nvvdd, &self.msvdd] {
+            for value in [
+                rail.min_voltage_uv,
+                rail.max_voltage_uv,
+                rail.overvoltage_uv,
+                rail.ocp_limit_ma,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                anyhow::ensure!(
+                    value > 0,
+                    "NVIDIA runtime settings must be positive integers"
+                );
+            }
+            if let Some(min) = rail.min_voltage_uv {
+                for upper in [rail.max_voltage_uv, rail.overvoltage_uv]
+                    .into_iter()
+                    .flatten()
+                {
+                    anyhow::ensure!(
+                        min <= upper,
+                        "NVIDIA runtime minimum voltage exceeds an upper policy"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NvidiaRailSettings {

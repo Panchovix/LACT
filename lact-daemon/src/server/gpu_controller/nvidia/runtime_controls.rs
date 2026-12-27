@@ -1632,34 +1632,7 @@ pub(super) fn validate_settings(settings: Option<&NvidiaRailControls>) -> anyhow
     let Some(settings) = settings else {
         return Ok(());
     };
-    for rail in [&settings.nvvdd, &settings.msvdd] {
-        for value in [
-            rail.min_voltage_uv,
-            rail.max_voltage_uv,
-            rail.overvoltage_uv,
-            rail.ocp_limit_ma,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ensure!(
-                value > 0,
-                "NVIDIA runtime settings must be positive integers"
-            );
-        }
-        if let Some(min) = rail.min_voltage_uv {
-            for upper in [rail.max_voltage_uv, rail.overvoltage_uv]
-                .into_iter()
-                .flatten()
-            {
-                ensure!(
-                    min <= upper,
-                    "NVIDIA runtime minimum voltage exceeds an upper policy"
-                );
-            }
-        }
-    }
-    Ok(())
+    settings.validate()
 }
 
 #[cfg(all(test, not(miri)))]
