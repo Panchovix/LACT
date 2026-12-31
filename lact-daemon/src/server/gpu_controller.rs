@@ -37,7 +37,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::LazyLock;
 use std::sync::Mutex;
-use std::{collections::HashMap, fs, path::PathBuf, rc::Rc};
+use std::{collections::HashMap, fs, path::Path, path::PathBuf, rc::Rc};
 use tokio::{sync::Notify, task::JoinHandle};
 use tracing::{error, warn};
 
@@ -321,6 +321,17 @@ pub(crate) fn init_controller(
 ) -> anyhow::Result<Box<dyn GpuController>> {
     static INIT_MUTEX: Mutex<()> = Mutex::new(());
 
+    // Resolve snapshot paths before loading any vendor libraries. Missing or
+    // invalid NVIDIA data must not fall through to a hardware controller.
+    if common.driver == "nvidia" && !is_real_sysfs_path(&common.sysfs_path) {
+        #[cfg(feature = "mock")]
+        return MockGpuController::new(common)
+            .map(|controller| Box::new(controller) as DynGpuController)
+            .context("Missing or invalid NVIDIA snapshot info.json");
+        #[cfg(not(feature = "mock"))]
+        anyhow::bail!("NVIDIA snapshots require the mock feature");
+    }
+
     #[cfg(not(feature = "nvidia"))]
     let _ = config;
 
@@ -392,12 +403,8 @@ pub(crate) fn init_controller(
                 error!("Intel DRM library missing, Intel controls will not be available");
             }
         }
-        #[cfg(feature = "mock")]
-        "nvidia" if let Some(controller) = MockGpuController::new(common.clone()) => {
-            return Ok(Box::new(controller));
-        }
         #[cfg(feature = "nvidia")]
-        "nvidia" if !cfg!(test) => {
+        "nvidia" => {
             // A failed NVIDIA controller must never become an AMD controller:
             // that would hide initialization failure behind unrelated controls.
             return initialize_nvidia(nvml.clone(), |nvml| {
@@ -467,15 +474,19 @@ fn get_embedded_device_name(pci_info: &GpuPciInfo) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(crate) fn is_real_sysfs_path(path: &Path) -> bool {
+    !cfg!(test) && path.starts_with("/sys/class/drm")
+}
+
 #[cfg(feature = "mock")]
 pub fn read_mock_snapshot(
     device_path: &std::path::Path,
 ) -> Option<super::handler::SnapshotDeviceInfo> {
     let info_path = device_path.parent()?.parent()?.join("info.json");
     let raw_snapshot = std::fs::read_to_string(&info_path).ok()?;
-    let snapshot = serde_json::from_str(&raw_snapshot).expect("could not parse snapshot");
-
-    Some(snapshot)
+    serde_json::from_str(&raw_snapshot)
+        .inspect_err(|err| error!("Could not parse snapshot {}: {err}", info_path.display()))
+        .ok()
 }
 
 #[cfg(test)]

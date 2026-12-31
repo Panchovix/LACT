@@ -53,6 +53,10 @@ impl GpuController for MockGpuController {
         async move { info }.boxed_local()
     }
 
+    fn get_api_info(&self, _unique_vendor: bool) -> LocalBoxFuture<'_, DeviceApiInfo> {
+        async { self.snapshot.info.api_info.clone() }.boxed_local()
+    }
+
     fn apply_config<'a>(
         &'a self,
         _config: &'a GpuConfig,
@@ -81,7 +85,7 @@ impl GpuController for MockGpuController {
     }
 
     fn reset_clocks(&self) -> anyhow::Result<()> {
-        Ok(())
+        Err(anyhow!("Reset is not supported on mock controllers"))
     }
 
     fn get_power_profile_modes(&self) -> anyhow::Result<PowerProfileModesTable> {
@@ -94,5 +98,56 @@ impl GpuController for MockGpuController {
 
     fn process_list(&self) -> anyhow::Result<ProcessList> {
         Ok(ProcessList::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{build_controller_info, init_controller};
+    use crate::{config::Config, server::handler::read_pci_db};
+    use lact_schema::{ClocksTable, config::GpuConfig};
+    use std::{fs, path::Path};
+
+    #[tokio::test]
+    async fn nvidia_fixtures_are_read_only_and_missing_data_is_an_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/snapshots/nvidia");
+        let db = read_pci_db();
+        for (name, card) in [
+            ("rtx2060super", "card0"),
+            ("rtx3060ti", "card0"),
+            ("rtx4070super", "card1"),
+            ("rtx4080", "card1"),
+            ("rtx5060", "card0"),
+        ] {
+            let path = root.join(name).join(card).join("device");
+            let common = build_controller_info(path, &db).unwrap();
+            assert!(common.pci_slot_name.starts_with("ffff:"));
+            let ctl = init_controller(common.clone(), &Config::default()).unwrap();
+            assert_eq!(ctl.controller_type(), "mock");
+            let info = ctl.get_info(false, false).await;
+            assert!(info.driver.starts_with("nvidia"));
+            let _ = ctl.get_api_info(false).await;
+            let _ = ctl.get_stats(None);
+            let Some(ClocksTable::Nvidia(table)) = ctl.get_clocks_info(None).unwrap().table else {
+                panic!("Missing NVIDIA clock table for {name}");
+            };
+            assert!(!table.gpu_vf_curve.is_empty());
+            if name == "rtx4080" {
+                let drm = info.drm_info.unwrap();
+                assert_eq!(drm.streaming_multiprocessors, Some(76));
+                assert_eq!(drm.cuda_cores, Some(9728));
+                assert_eq!(table.gpu_vf_curve.len(), 127);
+                let domains = table.clock_domains.unwrap();
+                assert!(domains.xbar_clock_offset.is_some() && domains.sys_clock_offset.is_some());
+            }
+            assert!(ctl.apply_config(&GpuConfig::default()).await.is_err());
+            assert!(ctl.reset_clocks().is_err());
+            let dir = tempfile::tempdir().unwrap();
+            let mut incomplete = common;
+            incomplete.sysfs_path = dir.path().join("card0/device");
+            assert!(init_controller(incomplete.clone(), &Config::default()).is_err());
+            fs::write(dir.path().join("info.json"), "{").unwrap();
+            assert!(init_controller(incomplete, &Config::default()).is_err());
+        }
     }
 }
