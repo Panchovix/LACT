@@ -62,6 +62,25 @@ pub struct DriverHandle {
     display_handle: Option<NvHandle>,
 }
 
+fn sm_count(enabled_tpcs: u32, sms_per_tpc: u32) -> anyhow::Result<u32> {
+    // Older devices can report zero for the optional per-TPC multiplier.
+    ensure!(enabled_tpcs != 0, "No enabled TPCs reported");
+    enabled_tpcs
+        .checked_mul(sms_per_tpc.max(1))
+        .context("SM count overflow")
+}
+
+#[cfg(test)]
+#[test]
+fn sm_counter_handles_single_and_dual_sm_topologies() {
+    assert_eq!(sm_count(34, 0).unwrap(), 34);
+    assert_eq!(sm_count(28, 1).unwrap(), 28);
+    assert_eq!(sm_count(15, 2).unwrap(), 30);
+    assert_eq!(sm_count(85, 2).unwrap(), 170);
+    assert!(sm_count(0, 2).is_err());
+    assert!(sm_count(u32::MAX, 2).is_err());
+}
+
 impl DriverHandle {
     pub fn open(minor_number: u32, expected_slot: &PciSlotInfo) -> anyhow::Result<Self> {
         let nvidiactl_fd: OwnedFd = File::options()
@@ -163,12 +182,27 @@ impl DriverHandle {
     }
 
     pub fn get_sm_count(&self) -> anyhow::Result<u32> {
-        Ok(
-            self.get_gr_info(NV2080_CTRL_GR_INFO_INDEX_SHADER_PIPE_SUB_COUNT)?
-                * self
-                    .get_gr_info(NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC)?
-                    .max(1),
-        )
+        // The global SM order structure changes size between driver families.
+        // Read both topology counters in a single variable-length query.
+        let mut items = [
+            NV2080_CTRL_GR_INFO {
+                index: NV2080_CTRL_GR_INFO_INDEX_SHADER_PIPE_SUB_COUNT,
+                data: 0,
+            },
+            NV2080_CTRL_GR_INFO {
+                index: NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC,
+                data: 0,
+            },
+        ];
+        let mut params = NV2080_CTRL_GR_GET_INFO_PARAMS {
+            grInfoListSize: u32::try_from(items.len())?,
+            grInfoList: items.as_mut_ptr().cast(),
+            grRouteInfo: unsafe { mem::zeroed() },
+        };
+        unsafe {
+            self.query_rm_control(NV2080_CTRL_CMD_GR_GET_INFO, &mut params)?;
+        }
+        sm_count(items[0].data, items[1].data)
     }
 
     pub fn get_ram_type(&self) -> anyhow::Result<&'static str> {
@@ -559,24 +593,6 @@ impl DriverHandle {
 
         unsafe {
             self.query_rm_control(NV2080_CTRL_CMD_FB_GET_INFO, &mut params)?;
-        }
-
-        Ok(info_list[0].data)
-    }
-
-    fn get_gr_info(&self, stat_index: u32) -> anyhow::Result<u32> {
-        let mut info_list = vec![NV2080_CTRL_GR_INFO {
-            index: stat_index,
-            data: 0,
-        }];
-        let mut params = NV2080_CTRL_GR_GET_INFO_PARAMS {
-            grInfoListSize: u32::try_from(info_list.len()).unwrap(),
-            grInfoList: info_list.as_mut_ptr().cast(),
-            grRouteInfo: unsafe { mem::zeroed() },
-        };
-
-        unsafe {
-            self.query_rm_control(NV2080_CTRL_CMD_GR_GET_INFO, &mut params)?;
         }
 
         Ok(info_list[0].data)
