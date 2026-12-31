@@ -160,7 +160,7 @@ fn nvidia_pstates_lines(table: &NvidiaClocksTable) -> Vec<String> {
             ratio.current, ratio.min, ratio.max
         ));
     }
-    for domain in &table.clock_domain_offsets {
+    for domain in table.domain_offsets().iter() {
         let freq = domain.freq;
         let voltage = domain
             .voltage
@@ -1059,6 +1059,48 @@ mod tests {
         assert!(lines.contains(&"Core clock range: 210-2257 MHz".to_owned()));
         assert!(lines.contains(&"Memory clock range: 405-7501 MHz".to_owned()));
         assert!(lines.contains(&"Voltage boost: current 0%, range 0..100%".to_owned()));
+    }
+
+    #[test]
+    fn upstream_snapshot_domains_are_visible_without_duplicate_rows() {
+        let mut table = table();
+        let domains = lact_schema::NvidiaClockDomains {
+            xbar_clock_offset: Some(NvidiaClockOffset {
+                current: 25,
+                min: -1000,
+                max: 1000,
+                default: 0,
+            }),
+            ..Default::default()
+        };
+        table.clock_domains = Some(domains);
+        let lines = nvidia_pstates_lines(&table);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("XBAR (ID 1): +25 MHz"))
+        );
+        assert!(table.clock_domain_offsets.is_empty());
+        table
+            .clock_domain_offsets
+            .push(lact_schema::NvidiaClockDomainOffset {
+                domain: 1,
+                name: "XBAR".into(),
+                freq: NvidiaClockOffset {
+                    current: 50,
+                    min: -500,
+                    max: 500,
+                    default: 0,
+                },
+                voltage: None,
+            });
+        let lines = nvidia_pstates_lines(&table);
+        assert_eq!(lines.iter().filter(|line| line.contains("XBAR")).count(), 1);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("XBAR (ID 1): +50 MHz"))
+        );
     }
 
     #[test]

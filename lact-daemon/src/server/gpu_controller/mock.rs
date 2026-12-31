@@ -137,8 +137,19 @@ mod tests {
                 assert_eq!(drm.streaming_multiprocessors, Some(76));
                 assert_eq!(drm.cuda_cores, Some(9728));
                 assert_eq!(table.gpu_vf_curve.len(), 127);
-                let domains = table.clock_domains.unwrap();
-                assert!(domains.xbar_clock_offset.is_some() && domains.sys_clock_offset.is_some());
+                let domains = table.domain_offsets();
+                assert_eq!(domains.len(), 2);
+                assert_eq!((domains[0].domain, domains[0].name.as_str()), (1, "XBAR"));
+                assert_eq!((domains[1].domain, domains[1].name.as_str()), (2, "SYS"));
+                assert!(domains.iter().all(|entry| entry.voltage.is_none()));
+            }
+            if name == "rtx5060" {
+                let domains = table.domain_offsets();
+                assert_eq!(domains.len(), 2);
+                for entry in domains.iter() {
+                    let voltage = entry.voltage.unwrap();
+                    assert_eq!((voltage.min, voltage.max), (-50, 50));
+                }
             }
             assert!(ctl.apply_config(&GpuConfig::default()).await.is_err());
             assert!(ctl.reset_clocks().is_err());

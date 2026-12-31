@@ -522,6 +522,54 @@ pub struct NvidiaClocksTable {
     pub domain_vf_curves: Vec<NvidiaDomainVfCurve>,
 }
 
+impl NvidiaClocksTable {
+    /// Upstream snapshots store XBAR and SYS by name. Prefer the full domain
+    /// list supplied by this daemon and leave the serialized snapshot intact.
+    pub fn domain_offsets(&self) -> std::borrow::Cow<'_, [NvidiaClockDomainOffset]> {
+        let Some(named) = self
+            .clock_domains
+            .filter(|_| self.clock_domain_offsets.is_empty())
+        else {
+            return std::borrow::Cow::Borrowed(&self.clock_domain_offsets);
+        };
+        let offsets = [
+            (
+                1,
+                "XBAR",
+                named.xbar_clock_offset,
+                named.xbar_voltage_offset,
+            ),
+            (2, "SYS", named.sys_clock_offset, named.sys_voltage_offset),
+        ]
+        .into_iter()
+        .filter_map(|(domain, name, freq, voltage)| {
+            let freq = freq?;
+            let voltage = voltage.and_then(|v| {
+                // Do not expand the fork's MSVDD limits for a foreign table.
+                let min = v.min.max(-50);
+                let max = v.max.min(50);
+                if !(min..=max).contains(&v.current) {
+                    return None;
+                }
+                Some(NvidiaClockOffset {
+                    current: v.current,
+                    default: v.default.clamp(min, max),
+                    min,
+                    max,
+                })
+            });
+            Some(NvidiaClockDomainOffset {
+                domain,
+                name: name.into(),
+                freq,
+                voltage,
+            })
+        })
+        .collect();
+        std::borrow::Cow::Owned(offsets)
+    }
+}
+
 /// The V/F curve of a clock domain other than GPC.
 ///
 /// Reported for information only: the driver exposes no way to check whether a

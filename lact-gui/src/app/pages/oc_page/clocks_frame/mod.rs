@@ -999,8 +999,8 @@ impl ClocksFrame {
         // Every one of these domains is fed by the same MSVDD rail, so offsetting
         // all of them together is the common case. The master row covers that,
         // and the per-domain rows below it stay editable as overrides.
-        let voltages: Vec<_> = table
-            .clock_domain_offsets
+        let domains = table.domain_offsets();
+        let voltages: Vec<_> = domains
             .iter()
             .filter_map(|domain_offset| domain_offset.voltage.as_ref())
             .collect();
@@ -1030,7 +1030,7 @@ impl ClocksFrame {
             });
         }
 
-        for domain_offset in &table.clock_domain_offsets {
+        for domain_offset in domains.iter() {
             self.set_clock(
                 ClockspeedType::ClockDomainOffset(domain_offset.domain),
                 ClocksData {
@@ -1363,6 +1363,21 @@ mod tests {
                 .get(&ClocksSetting::MsvddMaster)
                 .is_none()
         );
+        assert_eq!(serialize(), stored);
+
+        // A named-only snapshot must also populate the advanced rows.
+        load(NvidiaClocksTable {
+            clock_domains: Some(lact_schema::NvidiaClockDomains {
+                xbar_clock_offset: Some(domain(1, 0, -50, 50).freq),
+                sys_clock_offset: Some(domain(2, 0, -50, 50).freq),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        for id in [1, 2] {
+            let row = adjustment(ClocksSetting::Clock(ClockspeedType::ClockDomainOffset(id)));
+            assert_eq!(row.value(), 200.0);
+        }
         assert_eq!(serialize(), stored);
     }
 }
